@@ -67,7 +67,7 @@ class ScreensTest {
         val root = LayoutInflater.from(activity).inflate(R.layout.activity_settings, FrameLayout(activity), false)
         assertNotNull(root.findViewById<View>(R.id.rowDeviceName))
         root.findViewById<TextView>(R.id.rowDeviceNameSub).text = "Work phone"
-        root.findViewById<TextView>(R.id.versionText).text = "ClipBridge 2.2.0"
+        root.findViewById<TextView>(R.id.versionText).text = "ClipBridge ${BuildConfig.VERSION_NAME}"
         save(root, activity, "settings-phone-light", 411, 1500)
     }
 
