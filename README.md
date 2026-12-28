@@ -3,9 +3,10 @@
 **Copy something on your computer — it's waiting on your phone in a few seconds. Copy on your phone — it's waiting back on your computer.** No cables, no new accounts, and nothing stored on anyone else's server: your clips travel through a hidden folder in **your own Google Drive**, scrambled before they ever leave your device.
 
 - **Private by design.** Everything is end-to-end encrypted with a phrase only you know. Google — and anyone who somehow got into your Drive — would only see scrambled data, never your actual clips or file names.
-- **Keeps the last 10 clips**, plus up to 10 you pin so they never age out. A search box finds an older one fast.
+- **Keeps the last 10 clips**, plus up to 10 you pin so they never age out. A search box finds an older one fast. Files sent together are all kept for at least a day, however many there are.
 - **Send text, photos, videos, or any other file, either way** — type a note or tap the paperclip on the phone or in Chrome. No size limit beyond your own Drive space: big files stream over in pieces, show a progress bar, and pick up where they stopped if the connection drops.
 - **Send several files at once** — every one of them arrives, not just the last.
+- **Offline? It waits.** What you send without a connection is queued and goes out when you are back (kept up to 3 days).
 - **Previews** of images right in the list, with their file names; other files show their type (PDF, ZIP…) at a glance.
 - **Tidy history** — pinned clips sit in their own section at the top. Swipe a clip away on the phone (with a few seconds to undo), or use its delete button in Chrome.
 - **Name your devices** ("Work laptop", "Mum's phone") so you always know where something came from. Names travel encrypted, like everything else.
@@ -19,13 +20,15 @@
 
 Setup takes about 5 minutes, once.
 
+**Already using ClipBridge? Update both the phone and the computer to 2.3.0.** Version 2.2.0 does not know that files sent together should be kept, and a passphrase first set up in 2.3.0 won't match on a device still running 2.2.0.
+
 ---
 
 ## 1. Add it to Chrome (your computer)
 
 ClipBridge isn't on the Chrome Web Store yet, so it installs by hand — it only takes about a minute, and Chrome walks you through it:
 
-1. Download **[ClipBridge-Chrome-Extension.zip](https://github.com/Ashimayed/Clipbridge/releases/latest/download/ClipBridge-Chrome-Extension.zip)** (the latest release, currently version <!-- version -->2.2.0<!-- /version -->).
+1. Download **[ClipBridge-Chrome-Extension.zip](https://github.com/Ashimayed/Clipbridge/releases/latest/download/ClipBridge-Chrome-Extension.zip)** (the latest release, currently version <!-- version -->2.3.0<!-- /version -->).
 2. **Unzip it** somewhere you won't delete later — Chrome loads the extension from this folder every time it starts.
 3. In Chrome, go to **chrome://extensions** (type or paste that into the address bar and press Enter).
 4. Turn on **Developer mode**, top right. This is just Chrome's way of allowing extensions that aren't from the Web Store yet — it doesn't change anything else about your browser.
@@ -63,8 +66,13 @@ That's it — copy something on one device, and it should land on the other with
 | Send a file from the computer | ClipBridge icon → **paperclip**, or paste/drag files straight into the popup. Big ones keep going even if you close the popup. |
 | Delete a clip everywhere | Phone: swipe it left or right (tap **Undo** within 4 seconds if that was a mistake). Chrome: hover over it, click the bin, then **Delete?** to confirm. |
 | Give a device a name | Phone: **Settings → Device name**. Chrome: **Settings → This computer's name**. |
-| Copying a password | Flip **Auto-send** off in the popup first — nothing uploads until you flip it back on. |
+| Copying a password | Flip **Auto-send** off in the popup first (or press **Alt+Shift+L**) — nothing you copy uploads until you flip it back on. |
+| Send what's on the computer's clipboard right now | **Alt+Shift+K**, even while auto-send is off. Change either shortcut at `chrome://extensions/shortcuts`. |
+| Stop the computer receiving for a while | Popup → **Settings → Receive on this computer**. New clips still show in the list, but aren't copied or saved. |
+| Send from the phone's home screen | Phone: **Settings → Home screen widget** adds a small **Send clipboard** button. |
+| Keep received photos in your gallery | Phone: **Settings → Save received photos to Gallery** (off by default). They go to `Pictures/ClipBridge`. |
 | Right-click on a web page | **Send selected text / link / this page to phone** — works even while auto-send is paused. |
+| No connection when you send | It waits, and goes out on its own once you're back online. After 3 days it is dropped. In Chrome you can cancel a waiting item. |
 | Need an older clip | The last 10 are listed in the app and the popup. Tap one to copy it again, or use **Search**. |
 | Want to keep a clip around | Tap its pin icon (up to 10 pinned). Pinned clips move to their own **Pinned** section at the top and never get pushed out by newer ones. |
 | Setting up a second phone or computer | In Chrome: **Settings → Set up another device** shows a QR code — scan it from the new phone's passphrase screen instead of retyping. |
@@ -100,17 +108,18 @@ Nothing is sent to Google or anywhere else during the scan — the code only car
 
 In plain language, no computer science degree required: **the only thing that can unlock your clips is your passphrase.** Google, Drive, and anyone who somehow gets into your Google account see nothing but random bytes, a random file name, and a file size.
 
-- **Encryption:** AES-256, with a key built from your passphrase (PBKDF2-SHA256, 310,000 rounds, salted with your account). Every clip — including its real file name and type — is encrypted on your device before it's ever uploaded.
+- **Encryption:** AES-256, with a key built from your passphrase (PBKDF2-SHA256, 600,000 rounds (310,000 for passphrases set before 2.3.0; choose a new passphrase to move to the stronger setting), salted with your account). Every clip — including its real file name and type — is encrypted on your device before it's ever uploaded.
 - **Tampering:** every clip is sealed shut. If anyone changed, reordered, or planted something in your Drive folder, both apps notice and quietly refuse it — nobody can slip a fake file into your Downloads.
 - **Other people, same computer:** each Google account gets its own hidden folder, reachable only by this app while signed in as you. Someone else's ClipBridge — even on your computer — only ever sees their own clips. Signing out also wipes the passphrase key from that device.
 - **On your phone:** the key lives inside Android's hardware-backed Keystore. It's never included in backups or device transfers, and nothing in the app's files can read it out. Other apps can't reach ClipBridge's clipboard-reading code directly — only through the normal Share screen.
 - **Nobody else can push you a fake update:** Android only installs updates signed with the same key as the one already on your phone. The Chrome extension's code lives on your computer, so a Windows/Mac password is what protects that side.
 - **The debug log is scrubbed** before it's ever shown — no email address, no access token, no file ID, nothing long enough to be a key. Just short, generic notes like "Sent a clip" or "Poll failed: offline." Safe to paste into an email.
 - **Device names** are inside each clip's encrypted header, so Drive never sees them.
-- **Previews and received files stay on your device**, in app-private storage that is never backed up. Previews are made once from data the device already has whenever possible (so images aren't downloaded twice), and they're wiped on sign-out, passphrase change, or **Delete all clips**. Files picked in Chrome wait in the extension's private storage only until they're sent, and are removed right after — sent or not.
-- **On the lock screen** the phone only says "New clip from ClipBridge", never what the clip says.
+- **Previews and received files stay on your device.** Previews and the app's own copies are in private storage that is never backed up (files you receive are also saved to Downloads, and photos to your Gallery if you turn that on). Previews are made once from data the device already has whenever possible (so images aren't downloaded twice), and they're wiped on sign-out, passphrase change, or **Delete all clips**. Anything waiting to be sent sits in private storage until it goes, you cancel it (Chrome), you sign out, or 3 days pass.
+- **On the lock screen**, what a notification shows follows your phone's settings. With "hide sensitive content" on, it says only "New clip from ClipBridge"; otherwise it can show the start of the clip.
 - **A pin** is stored as a plain flag in Drive's metadata, next to the size and timestamp Drive already shows — it says a clip is marked to stick around, nothing about what's in it.
-- **The QR pairing code** is just your existing key, repackaged — it can't do anything your passphrase couldn't already do, and it's on screen for 60 seconds at most.
+- **The QR pairing code** holds your key, so anyone who scans it can read your clips. Chrome asks for your passphrase before showing it, and it stays on screen for 60 seconds at most.
+- **After you change your passphrase**, each device that had the old one keeps up to three earlier keys so your older and pinned clips still open. Signing out erases them.
 
 ## Good to know
 
@@ -133,7 +142,7 @@ A few honest limits, so nothing catches you off guard:
 | Problem | Try this |
 |---|---|
 | Phone sign-in fails or closes instantly | Give it a few minutes after first installing — Google sign-in can take a moment to catch up. |
-| "Access blocked: app has not completed verification" | This app is still in testing — [email us](mailto:ashimayed2@gmail.com) with the Google account you'd like added. |
+| "Google hasn't verified this app" when signing in | Expected for a small free app. Click **Advanced**, then **Go to ClipBridge**. It only asks for its own hidden folder in your Drive. |
 | "A clip couldn't be unlocked" / clips show as **Locked** | The passphrases don't match on both devices. Compare the check codes, then set the same passphrase on both. |
 | Phone stops receiving after a while | Battery optimization likely paused it — recheck the background/battery setting from Step 2. |
 | Nothing arrives anywhere | Double-check both devices are signed into the **same** Google account. |
@@ -166,7 +175,7 @@ If you fork or copy this project, **generate your own keystore** (`keytool -genk
 
 ### Rotating the signing key
 
-An early version of this repository briefly contained a keystore file and its password. Both have been removed from the git history, but anyone who copied the repository before then could still have them, so treat that key as exposed and switch to a new one:
+An early version of this repository briefly contained a keystore file and its password. That key has since been replaced, and releases are signed with a new one. Treat the old one as exposed for good: copies may still exist. If you ever need to rotate a key again:
 
 1. Make a new key on your own computer (not in the repo):
 
@@ -190,7 +199,7 @@ An early version of this repository briefly contained a keystore file and its pa
 5. **Credentials → Create credentials → OAuth client ID**, twice:
    - **Android**: your own package name and your own keystore's SHA-1.
    - **Chrome Extension**: Item ID `oklffclikimjimhihbkaoddchdndlhdj` (fixed by the extension's manifest key, so it stays the same even for a fork). Copy the **Client ID** it shows.
-6. Open `chrome-extension/manifest.json` and replace `PASTE_YOUR_CHROME_CLIENT_ID.apps.googleusercontent.com` with that Client ID.
+6. Open `chrome-extension/manifest.json` and replace the value of `oauth2.client_id` with that Client ID.
 
 Both clients must be in the **same project** — that's what lets your phone and Chrome see the same hidden folder.
 
@@ -206,11 +215,11 @@ Either way, the release build can't be debugged over USB, so someone with your p
 
 ### Versions
 
-There is one version number for everything, in the `VERSION` file at the top of the repo. The Android build reads it directly (2.2.0 becomes version code 20200). To release a new version, change `VERSION`, set the same number in `chrome-extension/manifest.json` and in the `<!-- version -->` markers in `README.md`, `index.html` and `privacy.html`, then run `node scripts/check-version.mjs`; CI runs the same check and fails if anything disagrees. A push to `main` with a new version publishes release `v2.2.0` (etc.) with both `ClipBridge.apk` and `ClipBridge-Chrome-Extension.zip`.
+There is one version number for everything, in the `VERSION` file at the top of the repo. The Android build reads it directly (2.3.0 becomes version code 20300). To release a new version, change `VERSION`, set the same number in `chrome-extension/manifest.json` and in the `<!-- version -->` markers in `README.md`, `index.html` and `privacy.html`, then run `node scripts/check-version.mjs`; CI runs the same check and fails if anything disagrees. A push to `main` with a new version publishes release `v2.3.0` (etc.) with both `ClipBridge.apk` and `ClipBridge-Chrome-Extension.zip`.
 
 ### Tests
 
-Both apps share one encryption format, and they must produce **byte-identical** output. `protocol/test-vectors.json` holds known inputs and outputs (keys from passphrases, encrypted content and headers, QR pairing codes, sync pacing, pruning, file and device names). Both sides are tested against that same file, so any difference fails the build:
+Both apps share one encryption format, and they must produce **byte-identical** output. `protocol/test-vectors.json` holds known inputs and outputs (keys from passphrases, encrypted content and headers, QR pairing codes, sync pacing, pruning, file and device names). Both sides are tested against that same file, so any difference fails the build. Sync behaviour (queueing, pruning, old keys, cleanup) is tested too, against a stand-in for Drive:
 
 ```bash
 node --test tests/*.test.mjs
@@ -223,6 +232,10 @@ cd android-app && ./gradlew :core:test :app:testDebugUnitTest
 The Android tests need no phone or emulator. They also save screenshots of the main screens (light, dark, phone, tablet) to `android-app/app/build/screenshots`. Only regenerate the vectors (`node tests/gen-vectors.mjs`) when you change the format on purpose, and make the Android side pass again in the same change.
 
 ---
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). The bundled font and QR code generator keep their own licences:
 
 Font: Onest, © 2021 The Onest Project Authors (github.com/googlefonts/onest), under the SIL Open Font License (`FONT-LICENSE-OFL.txt`, `chrome-extension/fonts/OFL.txt`).
 

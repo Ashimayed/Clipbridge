@@ -152,10 +152,25 @@ class SetupActivity : ComponentActivity() {
         passStatus.text = "Checking…"
         lifecycleScope.launch {
             try {
-                val key = repo.deriveKey(a)
+                var key = repo.deriveKey(a)
                 keyCheckCode.text = Crypto.keyCheck(key)
                 keyCheckCard.visibility = View.VISIBLE
-                val match = try { repo.checkAgainstDrive(key) } catch (e: Exception) { null } // offline: can't compare
+                // Changing it is meant to differ from what's in Drive: nothing to warn about.
+                if (changing) {
+                    Toast.makeText(this@SetupActivity, "Use the same passphrase in Chrome. Key check ${Crypto.keyCheck(key)}.", Toast.LENGTH_LONG).show()
+                    commit(key)
+                    return@launch
+                }
+                var match = try { repo.checkAgainstDrive(key) } catch (e: Exception) { null } // offline: can't compare
+                if (match == KeyMatch.DIFFERENT_FROM_OTHER_DEVICE) {
+                    // The other device may have set it up with version 2.2.0 or earlier.
+                    val legacy = repo.deriveKey(a, Crypto.LEGACY_ITERATIONS)
+                    if (runCatching { repo.checkAgainstDrive(legacy) }.getOrNull() == KeyMatch.MATCHES_OTHER_DEVICE) {
+                        key = legacy
+                        keyCheckCode.text = Crypto.keyCheck(key)
+                        match = KeyMatch.MATCHES_OTHER_DEVICE
+                    }
+                }
                 if (match == KeyMatch.DIFFERENT_FROM_OTHER_DEVICE) {
                     pendingKey = key
                     warnCard.visibility = View.VISIBLE
@@ -179,6 +194,7 @@ class SetupActivity : ComponentActivity() {
         Notifier.clearAlert(this)
         prefs.syncEnabled = true
         SyncService.start(this)
+        SendWidget.refresh(this)
         if (changing) finish()
         else {
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))

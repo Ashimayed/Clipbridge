@@ -2,6 +2,7 @@ package app.clipbridge
 
 import android.app.AlertDialog
 import android.app.StatusBarManager
+import android.appwidget.AppWidgetManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -47,8 +48,15 @@ class SettingsActivity : ComponentActivity() {
         receive.setOnCheckedChangeListener { _, on ->
             prefs.syncEnabled = on
             if (on) SyncService.start(this) else SyncService.stop(this)
+            SendWidget.refresh(this)
         }
         findViewById<LinearLayout>(R.id.rowReceive).setOnClickListener { receive.toggle() }
+
+        val gallery = findViewById<Switch>(R.id.rowGallerySwitch)
+        gallery.isChecked = prefs.saveToGallery
+        gallery.setOnCheckedChangeListener { _, on -> prefs.saveToGallery = on }
+        findViewById<LinearLayout>(R.id.rowGallery).setOnClickListener { gallery.toggle() }
+        findViewById<LinearLayout>(R.id.rowWidget).setOnClickListener { addWidget() }
 
         findViewById<LinearLayout>(R.id.rowBattery).setOnClickListener {
             runCatching {
@@ -79,6 +87,7 @@ class SettingsActivity : ComponentActivity() {
                 repo.forgetLocalCopies()
                 repo.vault.clear()
                 prefs.clearAccount()
+                SendWidget.refresh(this)
                 startActivity(Intent(this, SetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
                 finish()
             }
@@ -131,6 +140,15 @@ class SettingsActivity : ComponentActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun addWidget() {
+        val manager = getSystemService(AppWidgetManager::class.java)
+        if (manager.isRequestPinAppWidgetSupported) {
+            manager.requestPinAppWidget(ComponentName(this, SendWidget::class.java), null, null)
+        } else {
+            Toast.makeText(this, "Long-press your home screen, choose Widgets, then ClipBridge.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun addTile() {

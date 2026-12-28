@@ -111,6 +111,20 @@ class CoreParityTest {
         }
     }
 
+    @Test fun batchPruningMatches() {
+        for (o in v.getJSONArray("pruneBatch").objects()) {
+            val items = o.getJSONArray("items").objects()
+                .map { PruneItem(it.getString("id"), it.getString("createdTime"), it.getBoolean("pinned"), it.getBoolean("batch")) }
+            val expected = o.getJSONArray("delete").let { a -> (0 until a.length()).map { a.getString(it) } }
+            assertEquals(expected, PrunePlan.idsToDelete(items, o.getInt("keep"), o.getLong("now")))
+        }
+    }
+
+    @Test fun defaultIterationsMatch() {
+        val rounds = v.getJSONArray("pbkdf2").objects().map { it.getInt("iterations") }
+        assertTrue(Crypto.ITERATIONS in rounds && Crypto.LEGACY_ITERATIONS in rounds)
+    }
+
     @Test fun namingRulesMatch() {
         for (o in v.getJSONArray("safeName").objects()) assertEquals(o.getString("output"), Names.safeName(o.getString("input")), o.toString())
         for (o in v.getJSONArray("deviceName").objects()) assertEquals(o.getString("output"), Names.cleanDeviceName(o.getString("input")), o.toString())

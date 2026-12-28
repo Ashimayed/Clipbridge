@@ -1,7 +1,9 @@
 // End-to-end encryption, format "CB1". MUST stay byte-identical to Crypto.kt (Android).
 // See Crypto.kt for the full format description.
 
-export const ITERATIONS = 310000;
+export const ITERATIONS = 600000;
+/** What versions up to 2.2.0 used. Still needed to join devices that set their passphrase back then. */
+export const LEGACY_ITERATIONS = 310000;
 export const CHUNK = 256 * 1024;
 const TAG = 16;
 const enc = new TextEncoder();
@@ -113,22 +115,29 @@ export async function encryptBytes(key, prefix, bytes) {
   return concat(...parts);
 }
 
-/** Decrypts a ciphertext stream (e.g. a fetch body) into plaintext pieces. Wrap them in a Blob to save. */
-export async function decryptStream(key, expectedPrefix, readable) {
+/**
+ * Decrypts a ciphertext stream (e.g. a fetch body). Without [sink] it returns the plaintext pieces
+ * (wrap them in a Blob). With [sink], each piece is handed over as soon as it is verified and
+ * nothing is kept, so a file of any size can go straight to disk.
+ */
+export async function decryptStream(key, expectedPrefix, readable, sink) {
   const reader = readable.getReader();
   const size = CHUNK + TAG;
   let buf = new Uint8Array(0);
   let headDone = false;
   let i = 0;
   const out = [];
+  const emit = sink || ((p) => { out.push(p); });
   const take = async (n, last) => {
     const piece = buf.slice(0, n);
     buf = buf.slice(n);
+    let plain;
     try {
-      out.push(await gcm('decrypt', key, concat(expectedPrefix, be32(i)), chunkAad(i, last), piece));
+      plain = await gcm('decrypt', key, concat(expectedPrefix, be32(i)), chunkAad(i, last), piece);
     } catch {
       throw new DecryptError('Wrong passphrase, or the clip was altered');
     }
+    await emit(plain);
     i++;
   };
   for (;;) {

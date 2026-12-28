@@ -22,6 +22,13 @@
    "iterations": 310000,
    "key": "f991ac161313198cdad2844cc95198282dae3884fa6e990164b4c17b46c749f8",
    "keyCheck": "3A42-B53E"
+  },
+  {
+   "passphrase": "purple couch tuesday",
+   "email": "a+b@gmail.com",
+   "iterations": 600000,
+   "key": "60504dafbb181de602d58d8f39a3c777112e02917086aae96f84b9f8dfb7439b",
+   "keyCheck": "910A-C82A"
   }
  ],
  "content": [
@@ -692,6 +699,149 @@
    ],
    "keep": 10,
    "delete": []
+  }
+ ],
+ "pruneBatch": [
+  {
+   "items": [
+    {
+     "id": "old",
+     "createdTime": "2026-01-01T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "edge",
+     "createdTime": "2026-01-02T00:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b1",
+     "createdTime": "2026-01-02T00:00:00.001Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b2",
+     "createdTime": "2026-01-02T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "s1",
+     "createdTime": "2026-01-02T13:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    },
+    {
+     "id": "s2",
+     "createdTime": "2026-01-02T14:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    }
+   ],
+   "keep": 0,
+   "now": 1767398400000,
+   "delete": [
+    "s2",
+    "s1",
+    "edge",
+    "old"
+   ]
+  },
+  {
+   "items": [
+    {
+     "id": "old",
+     "createdTime": "2026-01-01T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "edge",
+     "createdTime": "2026-01-02T00:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b1",
+     "createdTime": "2026-01-02T00:00:00.001Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b2",
+     "createdTime": "2026-01-02T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "s1",
+     "createdTime": "2026-01-02T13:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    },
+    {
+     "id": "s2",
+     "createdTime": "2026-01-02T14:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    }
+   ],
+   "keep": 1,
+   "now": 1767398400000,
+   "delete": [
+    "s1",
+    "edge",
+    "old"
+   ]
+  },
+  {
+   "items": [
+    {
+     "id": "old",
+     "createdTime": "2026-01-01T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "edge",
+     "createdTime": "2026-01-02T00:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b1",
+     "createdTime": "2026-01-02T00:00:00.001Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "b2",
+     "createdTime": "2026-01-02T12:00:00.000Z",
+     "pinned": false,
+     "batch": true
+    },
+    {
+     "id": "s1",
+     "createdTime": "2026-01-02T13:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    },
+    {
+     "id": "s2",
+     "createdTime": "2026-01-02T14:00:00.000Z",
+     "pinned": false,
+     "batch": false
+    }
+   ],
+   "keep": 3,
+   "now": 1767398400000,
+   "delete": [
+    "edge",
+    "old"
+   ]
   }
  ],
  "safeName": [

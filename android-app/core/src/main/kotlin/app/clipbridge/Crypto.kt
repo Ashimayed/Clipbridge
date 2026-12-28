@@ -35,7 +35,9 @@ data class ClipHeader(val name: String, val mime: String, val kind: String, val 
  * index + final flag in each chunk's AAD make reordering or truncation detectable.
  */
 object Crypto {
-    const val ITERATIONS = 310_000
+    const val ITERATIONS = 600_000
+    /** What versions up to 2.2.0 used: still needed to join devices that set their passphrase then. */
+    const val LEGACY_ITERATIONS = 310_000
     const val CHUNK = 256 * 1024
     private const val TAG = 16
     private val MAGIC = "CB1C".toByteArray()

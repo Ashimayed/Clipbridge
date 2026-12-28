@@ -94,6 +94,7 @@ class SyncService : Service() {
             if (screenOn.get()) {
                 try {
                     app.repo.poll()
+                    if (!app.repo.outbox.isEmpty()) app.repo.flushOutbox() // the connection works
                     errorStreak = 0
                     keyNotified = false
                 } catch (e: CancellationException) {

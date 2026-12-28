@@ -37,7 +37,7 @@ import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
-enum class SendResult { SENT, ALREADY_SYNCED }
+enum class SendResult { SENT, ALREADY_SYNCED, QUEUED }
 enum class KeyMatch { MATCHES_OTHER_DEVICE, NO_CLIPS_YET, DIFFERENT_FROM_OTHER_DEVICE }
 
 /** No passphrase set on this device yet. */
@@ -65,6 +65,7 @@ class ClipRepository(
     private val prefs: Prefs,
     val vault: KeyVault,
     private val drive: DriveApi,
+    private val tokens: suspend (String?) -> String = { Auth.token(ctx, it) },
 ) {
     private val _history = MutableStateFlow<List<ClipItem>>(emptyList())
     val history: StateFlow<List<ClipItem>> = _history
@@ -88,7 +89,10 @@ class ClipRepository(
 
     /** First ~200 chars of text clips, by Drive id. Decrypted, in memory only. */
     val previews = ConcurrentHashMap<String, String>()
-    private val headers = ConcurrentHashMap<String, Pair<ByteArray, ClipHeader>>()
+    /** What it takes to read a clip: the header, and which of our keys opened it. */
+    private class Opened(val prefix: ByteArray, val header: ClipHeader, val key: ByteArray)
+    private val headers = ConcurrentHashMap<String, Opened>()
+    val outbox = Outbox(ctx)
     private val undecryptableNotified = ConcurrentHashMap.newKeySet<String>()
 
     private val pollLock = Mutex()
@@ -101,12 +105,12 @@ class ClipRepository(
 
     private suspend fun <T> withToken(block: (String) -> T): T {
         val email = prefs.email
-        val token = Auth.token(ctx, email)
+        val token = tokens(email)
         return try {
             withContext(Dispatchers.IO) { block(token) }
         } catch (e: UnauthorizedException) {
             Auth.invalidate(ctx)
-            val fresh = Auth.token(ctx, email)
+            val fresh = tokens(email)
             withContext(Dispatchers.IO) { block(fresh) }
         }
     }
@@ -125,10 +129,10 @@ class ClipRepository(
 
     // ================================================================ passphrase
 
-    /** Slow on purpose (PBKDF2, ~1 s): makes guessing passphrases expensive. */
-    suspend fun deriveKey(passphrase: String): ByteArray = withContext(Dispatchers.Default) {
+    /** Slow on purpose (PBKDF2, 1-2 s): makes guessing passphrases expensive. */
+    suspend fun deriveKey(passphrase: String, rounds: Int = Crypto.ITERATIONS): ByteArray = withContext(Dispatchers.Default) {
         val email = prefs.email ?: throw IllegalStateException("Sign in first")
-        Crypto.deriveKey(passphrase, email)
+        Crypto.deriveKey(passphrase, email, rounds)
     }
 
     /** Compares a candidate key with what the other device has been using. */
@@ -142,7 +146,8 @@ class ClipRepository(
     fun saveKey(key: ByteArray) {
         vault.save(key)
         headers.clear(); previews.clear(); undecryptableNotified.clear(); thumbs.clear()
-        DebugLog.add("Passphrase saved, key check ${Crypto.keyCheck(key)}")
+        deleteIncoming()
+        DebugLog.add("Passphrase saved")
     }
 
     // ================================================================ pinning
@@ -150,7 +155,7 @@ class ClipRepository(
     /** Toggles a clip's pinned state. Pinned clips are excluded from the "keep the newest 10" pruning. */
     suspend fun setPinned(item: ClipItem, pinned: Boolean) {
         if (pinned) {
-            val current = withToken { t -> drive.list(t, pageSize = 100) }.count { it.pinned }
+            val current = withToken { t -> drive.list(t, pageSize = 1000) }.count { it.pinned }
             if (current >= PrunePlan.MAX_PINS) throw PinLimitException()
         }
         withToken { t -> drive.setPinned(t, item.id, pinned) }
@@ -164,40 +169,114 @@ class ClipRepository(
     /**
      * Sends text. [force] = an explicit choice (typed in the app, shared from another app): it is
      * sent even if it matches the last clip. Without it (clipboard capture), a repeat is skipped.
+     * With no connection it waits in the [outbox].
      */
     suspend fun sendText(text: String, force: Boolean = false): SendResult = sendLock.withLock {
         ActivityClock.touch()
         val hash = Names.sha256Text(text)
         if (!force && hash == prefs.lastHash) return@withLock SendResult.ALREADY_SYNCED
+        key() // no passphrase: say so now rather than queueing something that can't be sent
+        if (outbox.isEmpty()) { // otherwise it goes behind what is waiting, so order is kept
+            try {
+                uploadText(text, batch = false)
+                prefs.lastHash = hash
+                afterUpload()
+                return@withLock SendResult.SENT
+            } catch (e: TransientException) {
+                DebugLog.add("Waiting to send: ${e.message}")
+            }
+        }
+        outbox.addText(text)
+        prefs.lastHash = hash
+        SendJobService.schedule(ctx)
+        SendResult.QUEUED
+    }
+
+    /** [batch] = one of several sent together: all of them are kept for a day. */
+    suspend fun sendStaged(s: Staged, force: Boolean = false, batch: Boolean = false): SendResult = sendLock.withLock {
+        ActivityClock.touch()
+        val kind = if (s.mime.startsWith("image/")) "image" else "file"
+        try {
+            if (!force && s.hash != null && s.hash == prefs.lastHash) return@withLock SendResult.ALREADY_SYNCED
+            key()
+            if (outbox.isEmpty()) {
+                try {
+                    uploadFile(s.file, s.name, s.mime, kind, batch)
+                    if (s.hash != null) prefs.lastHash = s.hash
+                    afterUpload()
+                    return@withLock SendResult.SENT
+                } catch (e: TransientException) {
+                    DebugLog.add("Waiting to send: ${e.message}")
+                }
+            }
+            outbox.add(s.file, s.name, s.mime, kind)
+            if (s.hash != null) prefs.lastHash = s.hash
+            SendJobService.schedule(ctx)
+            SendResult.QUEUED
+        } finally {
+            s.file.delete() // already gone if it moved to the outbox
+        }
+    }
+
+    /**
+     * Sends whatever is waiting, oldest first. true = nothing is left to retry.
+     */
+    suspend fun flushOutbox(): Boolean {
+        while (true) {
+            val done = sendLock.withLock {
+                val q = outbox.list().firstOrNull() ?: return true
+                if (vault.load() == null) return true // signed out or no passphrase: nothing to retry
+                if (System.currentTimeMillis() - q.at > Outbox.MAX_AGE_MS) {
+                    outbox.remove(q)
+                    Notifier.alert(ctx, "Gave up sending", "${q.label()} waited for more than 3 days.")
+                    return@withLock false
+                }
+                try {
+                    if (q.kind == "text" && q.content.length() <= SMALL_UPLOAD) uploadText(q.content.readText(Charsets.UTF_8), batch = true)
+                    else uploadFile(q.content, q.name, q.mime, q.kind, batch = true)
+                    outbox.remove(q)
+                    afterUpload()
+                    false
+                } catch (e: TransientException) {
+                    true
+                } catch (e: NeedsConsentException) {
+                    Notifier.alert(ctx, "Sign in to ClipBridge again", "Something is waiting to be sent. Tap to open the app.")
+                    true
+                } catch (e: PermanentException) {
+                    outbox.remove(q) // retrying won't help (Drive full, too big...)
+                    Notifier.alert(ctx, "Clip not sent", e.message ?: "Drive refused it")
+                    false
+                }
+            }
+            if (done) return false
+        }
+    }
+
+    private fun Queued.label() = if (kind == "text") "A text clip" else name
+
+    private suspend fun uploadText(text: String, batch: Boolean) {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.size > SMALL_UPLOAD) { // huge text: stream it like a file instead of holding copies in memory
             val f = File(stagingDir(), "${System.nanoTime()}.txt").apply { writeBytes(bytes) }
-            return@withLock sendStagedLocked(Staged(f, "clip.txt", "text/plain", hash), kind = "text", force = true)
+            try { uploadFile(f, "clip.txt", "text/plain", "text", batch) } finally { f.delete() }
+            return
         }
         val key = key()
         val prefix = Crypto.newPrefix()
         val header = ClipHeader("clip.txt", "text/plain", "text", prefs.deviceLabel, bytes.size.toLong())
         val desc = Crypto.sealHeader(key, prefix, header)
         val cipher = Crypto.encryptBytes(key, prefix, bytes)
-        withRetry { withToken { t -> drive.uploadSmall(t, cipher, desc, prefs.deviceId) } }
-        prefs.lastHash = hash
-        afterUpload()
-        SendResult.SENT
+        val id = withRetry { withToken { t -> drive.uploadSmall(t, cipher, desc, prefs.deviceId, batch) } }
+        if (id != null) previews[id] = text.take(200)
     }
 
-    suspend fun sendStaged(s: Staged, force: Boolean = false): SendResult =
-        sendLock.withLock { sendStagedLocked(s, kind = null, force = force) }
-
-    private suspend fun sendStagedLocked(s: Staged, kind: String?, force: Boolean): SendResult {
-        ActivityClock.touch()
-        val size = s.file.length()
-        val transfer = if (size >= PROGRESS_MIN) Transfer(System.nanoTime(), s.name, 0, Crypto.cipherLength(size)) else null
+    private suspend fun uploadFile(file: File, name: String, mime: String, kind: String, batch: Boolean) {
+        val size = file.length()
+        val transfer = if (size >= PROGRESS_MIN) Transfer(System.nanoTime(), name, 0, Crypto.cipherLength(size)) else null
         try {
-            if (!force && s.hash != null && s.hash == prefs.lastHash) return SendResult.ALREADY_SYNCED
             val key = key()
-            val k = kind ?: if (s.mime.startsWith("image/")) "image" else "file"
             val prefix = Crypto.newPrefix()
-            val desc = Crypto.sealHeader(key, prefix, ClipHeader(Names.safeName(s.name), s.mime, k, prefs.deviceLabel, size))
+            val desc = Crypto.sealHeader(key, prefix, ClipHeader(Names.safeName(name), mime, kind, prefs.deviceLabel, size))
             transfer?.let { t -> _transfers.update { it + t }; Notifier.progress(ctx, t) }
             var lastNotified = 0L
             val progress = transfer?.let { t ->
@@ -207,15 +286,11 @@ class ClipRepository(
                     if (now - lastNotified >= 1_000) { lastNotified = now; Notifier.progress(ctx, t.copy(sent = sent, total = total)) }
                 }
             }
-            val id = withRetry { withToken { t -> drive.uploadEncryptedFile(t, s.file, key, prefix, desc, prefs.deviceId, progress) } }
-            if (s.hash != null) prefs.lastHash = s.hash
+            val id = withRetry { withToken { t -> drive.uploadEncryptedFile(t, file, key, prefix, desc, prefs.deviceId, progress, batch) } }
             // Our own image: make its preview now, so nobody downloads it again just to show it.
-            if (id != null && k == "image" && size <= 30_000_000L) runCatching { thumbs.store(id, s.file) }
-            afterUpload()
-            return SendResult.SENT
+            if (id != null && kind == "image" && size <= 30_000_000L) runCatching { thumbs.store(id, file) }
         } finally {
             transfer?.let { t -> _transfers.update { list -> list.filterNot { it.key == t.key } }; Notifier.cancelProgress(ctx, t) }
-            s.file.delete()
         }
     }
 
@@ -230,8 +305,13 @@ class ClipRepository(
     /**
      * Copies a content:// Uri into our cache. Call while the Uri is still readable. [hash] only
      * matters for clipboard captures (to skip re-sending the same thing), so it is skipped otherwise.
+     *
+     * Only content:// is accepted: a file:// path could point at our own private files. Set
+     * [fromOtherApp] for anything handed to us, so it can't point at our own file provider either.
      */
-    suspend fun stage(uri: Uri, hash: Boolean = true): Staged = withContext(Dispatchers.IO) {
+    suspend fun stage(uri: Uri, hash: Boolean = true, fromOtherApp: Boolean = false): Staged = withContext(Dispatchers.IO) {
+        val ours = uri.authority?.substringAfterLast('@') == "${ctx.packageName}.files"
+        if (uri.scheme != "content" || (fromOtherApp && ours)) throw PermanentException("That item can't be shared", 400)
         val cr = ctx.contentResolver
         var name = "file"
         var size = -1L
@@ -270,6 +350,8 @@ class ClipRepository(
                 DebugLog.add("Deleted a clip")
                 ActivityClock.touch()
                 previews.remove(id); headers.remove(id)
+                prefs.lastHash = null // the same thing can be sent again
+                incomingDir(id).deleteRecursively()
                 _history.update { list -> list.filterNot { it.id == id } }
                 thumbs.keepOnly(_history.value.map { it.id })
             } catch (e: CancellationException) {
@@ -303,10 +385,9 @@ class ClipRepository(
         if (h.size > Thumbs.MAX_DOWNLOAD_FOR_PREVIEW) return@withContext null
         thumbLock.withLock {
             thumbs.cached(item.id)?.let { return@withLock it }
-            val key = vault.load() ?: return@withLock null
-            val (prefix, _) = headers[item.id] ?: return@withLock null
+            val opened = headers[item.id] ?: return@withLock null
             val bytes = try {
-                Crypto.decryptBytes(key, prefix, withToken { t -> drive.downloadBytes(t, item.id) })
+                Crypto.decryptBytes(opened.key, opened.prefix, withToken { t -> drive.downloadBytes(t, item.id) })
             } catch (e: CancellationException) { throw e } catch (_: Exception) { return@withLock null }
             thumbs.store(item.id, bytes)
         }
@@ -323,7 +404,7 @@ class ClipRepository(
      * Downloads/ClipBridge instead, and older texts simply stay in the history.
      */
     suspend fun poll() = pollLock.withLock {
-        val key = vault.load() ?: throw NoKeyException()
+        key()
         val clips = try {
             withToken { t -> drive.list(t, pageSize = LIST_PAGE_SIZE) }
         } catch (e: NeedsConsentException) {
@@ -334,31 +415,34 @@ class ClipRepository(
             throw e
         }
         if (consentNotified) { consentNotified = false; Notifier.clearAlert(ctx) }
-        _history.value = clips.take(MAX_VISIBLE).map { toItem(it, key) }
+        _history.value = visibleOf(clips).map { toItem(it) }
+        deleteIncoming(keep = clips.mapTo(HashSet()) { it.id }) // clips deleted elsewhere or pruned
         if (clips.isNotEmpty()) runCatching { ActivityClock.touch(parseTime(clips.first().createdTime)) }
 
         val seen = prefs.seenIds
         if (seen == null) { prefs.seenIds = clips.map { it.id }; return@withLock } // first run: replay nothing
-        val fresh = clips.filter { it.id !in seen }
+        val seenSet = seen.toHashSet()
+        val fresh = clips.filter { it.id !in seenSet }
         if (fresh.isEmpty()) return@withLock
 
         val incoming = fresh.asReversed().filter { it.origin != prefs.deviceId }.mapNotNull { c ->
-            val opened = openCached(c, key)
+            val opened = openCached(c)
             if (opened == null) {
                 DebugLog.add("Couldn't unlock an incoming clip: passphrase mismatch")
                 if (undecryptableNotified.add(c.id)) Notifier.alert(ctx, "A clip couldn't be unlocked",
                     "Your devices seem to use different passphrases. Compare the key check codes in Settings.")
             }
-            opened?.let { Triple(c, it.first, it.second) }
+            opened?.let { c to it }
         }
-        val forClipboard = incoming.lastOrNull { (_, _, h) -> goesOnClipboard(h) }?.first?.id
+        val forClipboard = incoming.lastOrNull { (_, o) -> goesOnClipboard(o.header) }?.first?.id
 
         val retry = HashSet<String>()
         var failure: Exception? = null
-        for ((c, prefix, h) in incoming) {
+        for ((c, opened) in incoming) {
+            val h = opened.header
             if (h.kind == "text" && goesOnClipboard(h) && c.id != forClipboard) continue // a newer text replaced it
             try {
-                apply(c.id, prefix, h, notify = true, toClipboard = c.id == forClipboard)
+                apply(c.id, opened, notify = true, toClipboard = c.id == forClipboard)
                 DebugLog.add("Received a ${h.kind} from ${h.device.ifBlank { "another device" }}")
                 ActivityClock.touch()
             } catch (e: CancellationException) {
@@ -386,78 +470,98 @@ class ClipRepository(
         (h.kind == "text" && h.size <= MAX_CLIPBOARD_TEXT) || h.kind == "image"
 
     suspend fun applyItem(item: ClipItem) {
-        val key = key()
-        val clip = withToken { t -> drive.list(t) }.firstOrNull { it.id == item.id }
+        key()
+        val clip = withToken { t -> drive.list(t, pageSize = LIST_PAGE_SIZE) }.firstOrNull { it.id == item.id }
             ?: throw PermanentException("That clip no longer exists", 404)
-        val (prefix, header) = openCached(clip, key) ?: throw DecryptException("Can't unlock this clip")
-        apply(clip.id, prefix, header, notify = false, toClipboard = true)
+        val opened = openCached(clip) ?: throw DecryptException("Can't unlock this clip")
+        apply(clip.id, opened, notify = false, toClipboard = true)
     }
 
-    private suspend fun apply(id: String, prefix: ByteArray, h: ClipHeader, notify: Boolean, toClipboard: Boolean) {
-        val key = key()
+    private suspend fun apply(id: String, o: Opened, notify: Boolean, toClipboard: Boolean) {
+        val h = o.header
+        // Photos also go to the Gallery when asked, but only as they arrive (not on a later "copy").
+        val gallery = notify && prefs.saveToGallery && h.kind == "image" && h.mime in GALLERY_TYPES
         when {
             h.kind == "text" && h.size <= MAX_CLIPBOARD_TEXT -> {
-                val text = String(Crypto.decryptBytes(key, prefix, withToken { t -> drive.downloadBytes(t, id) }), Charsets.UTF_8)
+                val text = String(Crypto.decryptBytes(o.key, o.prefix, withToken { t -> drive.downloadBytes(t, id) }), Charsets.UTF_8)
                 setClipboard(ClipData.newPlainText("ClipBridge", text))
                 prefs.lastHash = Names.sha256Text(text)
                 previews[id] = text.take(200)
                 if (notify) Notifier.incoming(ctx, id, h.device, text.take(200), null, null, isText = true)
             }
             h.kind == "text" -> { // too big for Android's clipboard (~1 MB limit): save as a file instead
-                val uri = saveToDownloads(id, prefix, h.copy(name = "clip-${System.currentTimeMillis()}.txt"))
+                val uri = saveToDownloads(id, o, h.copy(name = "clip-${System.currentTimeMillis()}.txt"))
                 if (notify) Notifier.incoming(ctx, id, h.device,
                     "Text too long for the clipboard. Saved to Downloads/ClipBridge. Tap to open.", uri, "text/plain")
             }
             h.kind == "image" && toClipboard -> {
-                val dir = File(ctx.filesDir, "incoming").apply { mkdirs() }
+                // One folder per clip, so deleting the clip can delete exactly its copy.
+                val dir = incomingDir(id).apply { mkdirs() }
                 ensureSpace(dir, h.size)
-                val dest = File(dir, "${System.currentTimeMillis()}-${Names.safeName(h.name)}")
+                val dest = File(dir, Names.safeName(h.name))
                 val md = MessageDigest.getInstance("SHA-256")
                 try {
                     withToken { t ->
                         drive.download(t, id) { input ->
-                            DigestOutputStream(dest.outputStream(), md).use { Crypto.decrypt(key, prefix, input, it) }
+                            DigestOutputStream(dest.outputStream(), md).use { Crypto.decrypt(o.key, o.prefix, input, it) }
                         }
                     }
-                } catch (e: Exception) { dest.delete(); throw e }
+                } catch (e: Exception) { dir.deleteRecursively(); throw e }
                 runCatching { thumbs.store(id, dest) } // the list's preview, without downloading it again
                 val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", dest)
                 setClipboard(ClipData.newUri(ctx.contentResolver, "ClipBridge image", uri))
                 prefs.lastHash = Names.hex(md.digest())
-                trimIncoming(dir)
-                if (notify) Notifier.incoming(ctx, id, h.device, "Image copied. Paste it, or tap to view.", uri, h.mime, isText = true)
+                var saved = false
+                if (gallery) saved = runCatching {
+                    saveToMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_PICTURES}/ClipBridge", h) { out ->
+                        dest.inputStream().use { it.copyTo(out) }
+                    }
+                }.isSuccess
+                if (notify) Notifier.incoming(ctx, id, h.device,
+                    if (saved) "Image copied and saved to Gallery. Paste it, or tap to view." else "Image copied. Paste it, or tap to view.",
+                    uri, h.mime, isText = true)
+            }
+            gallery -> {
+                val uri = saveToMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_PICTURES}/ClipBridge", h) { out ->
+                    decryptInto(id, o, out)
+                }
+                Notifier.incoming(ctx, id, h.device, "${Names.safeName(h.name)} saved to Gallery. Tap to open.", uri, h.mime)
             }
             else -> { // files, and images that arrived together with a newer one
-                val uri = saveToDownloads(id, prefix, h)
+                val uri = saveToDownloads(id, o, h)
                 if (notify) Notifier.incoming(ctx, id, h.device, "${Names.safeName(h.name)} saved to Downloads/ClipBridge. Tap to open.", uri, h.mime)
             }
         }
     }
 
     suspend fun refreshHistory(withPreviews: Boolean) {
-        val key = vault.load() ?: return
-        val clips = withToken { t -> drive.list(t, pageSize = LIST_PAGE_SIZE) }.take(MAX_VISIBLE)
+        if (vault.load() == null) return
+        val clips = visibleOf(withToken { t -> drive.list(t, pageSize = LIST_PAGE_SIZE) })
         if (withPreviews) {
             for (c in clips) {
-                val o = openCached(c, key) ?: continue
-                if (o.second.kind == "text" && o.second.size <= 64_000 && !previews.containsKey(c.id)) {
+                val o = openCached(c) ?: continue
+                if (o.header.kind == "text" && o.header.size <= 64_000 && !previews.containsKey(c.id)) {
                     try {
                         val bytes = withToken { t -> drive.downloadBytes(t, c.id) }
-                        previews[c.id] = String(Crypto.decryptBytes(key, o.first, bytes), Charsets.UTF_8).take(200)
+                        previews[c.id] = String(Crypto.decryptBytes(o.key, o.prefix, bytes), Charsets.UTF_8).take(200)
                     } catch (e: CancellationException) { throw e } catch (_: Exception) {}
                 }
             }
         }
-        _history.value = clips.map { toItem(it, key) }
+        _history.value = clips.map { toItem(it) }
         withContext(Dispatchers.IO) { runCatching { thumbs.keepOnly(clips.map { it.id }) } }
     }
+
+    /** The newest clips plus every pinned one, however far down it is. */
+    private fun visibleOf(clips: List<DriveClip>) = clips.filterIndexed { i, c -> i < MAX_VISIBLE || c.pinned }
 
     suspend fun fetchEmail(): String? = withToken { t -> drive.email(t) }
 
     suspend fun deleteAllClips() {
         withToken { t -> drive.deleteAll(t) }
         previews.clear(); headers.clear(); _history.value = emptyList()
-        withContext(Dispatchers.IO) { thumbs.clear() }
+        prefs.lastHash = null
+        withContext(Dispatchers.IO) { thumbs.clear(); deleteIncoming() }
     }
 
     /** Sign-out: forget every decrypted copy this phone holds (previews, received images, unsent files). */
@@ -465,7 +569,9 @@ class ClipRepository(
         pendingDeletes.values.forEach { it.cancel() }
         previews.clear(); headers.clear(); undecryptableNotified.clear(); _history.value = emptyList()
         thumbs.clear()
-        File(ctx.filesDir, "incoming").listFiles()?.forEach { it.delete() }
+        deleteIncoming()
+        outbox.clear()
+        SendJobService.cancel(ctx)
         stagingDir().listFiles()?.forEach { it.delete() }
     }
 
@@ -477,17 +583,26 @@ class ClipRepository(
 
     // ================================================================ helpers
 
-    private fun toItem(c: DriveClip, key: ByteArray) =
-        ClipItem(c.id, c.createdTime, c.origin == prefs.deviceId, openCached(c, key)?.second, c.size, c.pinned)
+    private fun toItem(c: DriveClip) =
+        ClipItem(c.id, c.createdTime, c.origin == prefs.deviceId, openCached(c)?.header, c.size, c.pinned)
 
     private fun parseTime(iso: String): Long =
         runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrDefault(System.currentTimeMillis())
 
-    private fun openCached(c: DriveClip, key: ByteArray): Pair<ByteArray, ClipHeader>? {
+    private fun openCached(c: DriveClip): Opened? {
         headers[c.id]?.let { return it }
-        return try {
-            Crypto.openHeader(key, c.description).also { headers[c.id] = it }
-        } catch (e: Exception) { null }
+        for (key in vault.loadAll()) {
+            val o = runCatching { Crypto.openHeader(key, c.description) }.getOrNull() ?: continue
+            return Opened(o.first, o.second, key).also { headers[c.id] = it }
+        }
+        return null
+    }
+
+    private fun incomingDir(id: String) = File(File(ctx.filesDir, "incoming"), DriveApi.checkId(id))
+
+    /** Removes decrypted copies of received images: all of them, or those whose clip is not in [keep]. */
+    private fun deleteIncoming(keep: Set<String> = emptySet()) {
+        File(ctx.filesDir, "incoming").listFiles()?.filter { it.name !in keep }?.forEach { it.deleteRecursively() }
     }
 
     private suspend fun setClipboard(clip: ClipData) = withContext(Dispatchers.Main) {
@@ -496,24 +611,32 @@ class ClipRepository(
         ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
     }
 
-    private suspend fun saveToDownloads(id: String, prefix: ByteArray, h: ClipHeader): Uri {
-        val key = key()
+    private suspend fun decryptInto(id: String, o: Opened, out: OutputStream) =
+        withToken { t -> drive.download(t, id) { input -> Crypto.decrypt(o.key, o.prefix, input, out) } }
+
+    private suspend fun saveToDownloads(id: String, o: Opened, h: ClipHeader): Uri =
+        saveToMedia(MediaStore.Downloads.EXTERNAL_CONTENT_URI, Environment.DIRECTORY_DOWNLOADS + "/ClipBridge", h) { out ->
+            decryptInto(id, o, out)
+        }
+
+    /** Creates a file in shared storage and fills it. It stays hidden until complete; a failure removes it. */
+    private suspend fun saveToMedia(
+        collection: Uri, folder: String, h: ClipHeader, write: suspend (OutputStream) -> Unit,
+    ): Uri {
         val cr = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, Names.safeName(h.name))
-            put(MediaStore.Downloads.MIME_TYPE, h.mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/ClipBridge")
-            put(MediaStore.Downloads.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, Names.safeName(h.name))
+            put(MediaStore.MediaColumns.MIME_TYPE, h.mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val uri = withContext(Dispatchers.IO) { cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }
-            ?: throw IOException("Couldn't create the file in Downloads")
+        val uri = withContext(Dispatchers.IO) { cr.insert(collection, values) }
+            ?: throw IOException("Couldn't create the file")
         try {
-            withToken { t ->
-                val out: OutputStream = cr.openOutputStream(uri) ?: throw IOException("Couldn't open Downloads file")
-                out.use { o -> drive.download(t, id) { input -> Crypto.decrypt(key, prefix, input, o) } }
-            }
+            val out: OutputStream = cr.openOutputStream(uri) ?: throw IOException("Couldn't open the file")
+            out.use { write(it) }
             withContext(Dispatchers.IO) {
-                cr.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                cr.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             }
             return uri
         } catch (e: Exception) {
@@ -528,10 +651,6 @@ class ClipRepository(
         if (needed > 0 && dir.usableSpace < needed + 50L * 1024 * 1024) throw PermanentException("Not enough storage on this phone", 507)
     }
 
-    private fun trimIncoming(dir: File) {
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(DriveApi.MAX_CLIPS)?.forEach { it.delete() }
-    }
-
     companion object {
         private const val TAG = "ClipBridge"
         private const val SMALL_UPLOAD = 4 * 1024 * 1024
@@ -543,7 +662,8 @@ class ClipRepository(
         const val MAX_CLIPBOARD_TEXT = 256 * 1024L
         /** The newest 10 unpinned clips, plus up to 10 pinned ones that can be much older. */
         const val MAX_VISIBLE = DriveApi.MAX_CLIPS + PrunePlan.MAX_PINS
-        private const val LIST_PAGE_SIZE = MAX_VISIBLE + 20 // headroom for a burst from another device
+        private const val LIST_PAGE_SIZE = 200 // room for a big batch from another device
+        private val GALLERY_TYPES = setOf("image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif", "image/bmp")
 
         fun copyHashing(input: InputStream, dest: File): String {
             val md = MessageDigest.getInstance("SHA-256")

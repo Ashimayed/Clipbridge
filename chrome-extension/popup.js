@@ -6,7 +6,7 @@ import qrcode from './qr.js';
 
 const $ = (id) => document.getElementById(id);
 const bg = (msg) => chrome.runtime.sendMessage({ target: 'bg', ...msg });
-const VIEWS = ['viewSignIn', 'viewPass', 'viewDone', 'viewMain', 'viewSettings', 'viewSync', 'viewQr', 'viewName'];
+const VIEWS = ['viewSignIn', 'viewPass', 'viewDone', 'viewMain', 'viewSettings', 'viewSync', 'viewQr', 'viewQrCheck', 'viewName'];
 let status = {};
 let pendingKey = null;
 let passFromSettings = false;
@@ -33,6 +33,9 @@ async function refreshStatus() {
   $('autoSend').setAttribute('aria-checked', String(on));
   $('dot').className = on ? 'dot' : 'dot off';
   $('dot').title = on ? `Syncing as ${status.email || ''}` : 'Auto-send is paused';
+  const receive = status.receive !== false;
+  $('receive').setAttribute('aria-checked', String(receive));
+  $('paused').hidden = receive;
 }
 
 async function route() {
@@ -40,8 +43,9 @@ async function route() {
   if (!status.authOk) return show('viewSignIn');
   if (!status.hasKey) return openPass(false);
   show('viewMain');
-  loadHistory();
+  showCached().finally(loadHistory); // last known list at once, then the live one
   restoreTransfers();
+  renderWaiting();
 }
 
 // ================================================================ sign in
@@ -75,14 +79,26 @@ function openPass(fromSettings) {
   $('pass1').focus();
 }
 
-async function commitKey(raw) {
+async function commitKey(raw, note = '') {
   const code = await C.keyCheck(raw);
   await bg({ type: 'save-key', keyB64: C.b64(raw), keyCheck: code });
   $('pass1').value = '';
   $('pass2').value = '';
   pendingKey = null;
   $('doneCode').textContent = code;
+  $('doneNote').textContent = note || 'Your phone should show this same key check code. If it differs, the passphrases don\'t match.';
   show('viewDone');
+}
+
+/** Does [raw] open what is already in Drive? 'match', 'different', 'none' (empty) or 'unknown' (offline). */
+async function compareWithDrive(raw) {
+  try {
+    const clips = (await D.listClips()).filter((c) => c.description).slice(0, 3);
+    if (!clips.length) return 'none';
+    const key = await C.importKey(raw);
+    const opens = await Promise.all(clips.map((c) => C.openHeader(key, c.description).then(() => true, () => false)));
+    return opens.some(Boolean) ? 'match' : 'different';
+  } catch { return 'unknown'; }
 }
 
 async function savePass() {
@@ -95,19 +111,21 @@ async function savePass() {
   $('savePass').disabled = true;
   $('passStatus').textContent = 'Checking…';
   try {
-    const raw = await C.deriveKey(a, status.email || '');
-    // Compare with what the phone has been using, if it has sent anything yet.
-    let verdict = 'unknown';
-    try {
-      const clips = (await D.listClips()).filter((c) => c.description).slice(0, 3);
-      if (!clips.length) verdict = 'none';
-      else {
-        const key = await C.importKey(raw);
-        const opens = await Promise.all(clips.map((c) => C.openHeader(key, c.description).then(() => true, () => false)));
-        verdict = opens.some(Boolean) ? 'match' : 'different';
-      }
-    } catch { /* offline: can't compare, carry on */ }
+    const email = status.email || '';
+    const raw = await C.deriveKey(a, email);
+    // Changing it is meant to differ from what's in Drive, so there is nothing to warn about.
+    if (passFromSettings) {
+      await commitKey(raw, 'Set the same passphrase on your phone. It should then show this same code.');
+      return;
+    }
+    let verdict = await compareWithDrive(raw);
     if (verdict === 'different') {
+      // The other device may have set it up with version 2.2.0 or earlier.
+      const legacy = await C.deriveKey(a, email, C.LEGACY_ITERATIONS);
+      if ((await compareWithDrive(legacy)) === 'match') {
+        await commitKey(legacy);
+        return;
+      }
       pendingKey = raw;
       $('warn').hidden = false;
       $('passStatus').textContent = '';
@@ -137,6 +155,9 @@ $('autoSend').addEventListener('click', async () => {
 
 async function openSettings() {
   await refreshStatus();
+  const keys = Object.fromEntries((status.shortcuts || []).map((c) => [c.name, c.shortcut]));
+  $('keySend').textContent = keys['send-clipboard'] || 'Not set';
+  $('keyPause').textContent = keys['toggle-auto-send'] || 'Not set';
   $('setEmail').textContent = status.email || '';
   $('setCode').textContent = status.keyCheck || '';
   $('setSyncMode').textContent = SYNC_MODES[normalizeMode(status.syncMode)].label;
@@ -171,7 +192,17 @@ $('settingsBack').addEventListener('click', () => route());
 $('changePass').addEventListener('click', () => openPass(true));
 $('openSync').addEventListener('click', openSync);
 $('syncBack').addEventListener('click', openSettings);
-$('openQr').addEventListener('click', openQr);
+$('openQr').addEventListener('click', askForQr);
+$('qrCheckBack').addEventListener('click', openSettings);
+$('qrUnlock').addEventListener('click', unlockQr);
+$('qrPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') unlockQr(); });
+$('receive').addEventListener('click', async () => {
+  const on = $('receive').getAttribute('aria-checked') !== 'true';
+  await bg({ type: 'set-receive', on });
+  await refreshStatus();
+  toast(on ? 'Receiving on' : 'Receiving paused. New clips stay in the list.');
+});
+$('editKeys').addEventListener('click', () => chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }));
 $('qrBack').addEventListener('click', closeQr);
 $('qrHide').addEventListener('click', closeQr);
 $('copyDebug').addEventListener('click', async () => {
@@ -204,8 +235,8 @@ function openSync() {
 }
 
 // ================================================================ QR pairing
-// Chrome already has the key; this lets a phone join without retyping the passphrase.
-// The key is only ever shown for a short window, and never persists once this closes.
+// Chrome already has the key; this lets a phone join without retyping the passphrase. The code
+// carries the key itself, so showing it asks for the passphrase again, and it hides after a minute.
 
 const QR_SECONDS = 60;
 let qrTimer = null;
@@ -216,6 +247,34 @@ function closeQr() {
   $('qrImg').src = '';
   $('qrCode').textContent = '';
   show('viewSettings');
+}
+
+function askForQr() {
+  $('qrPass').value = '';
+  $('qrPassStatus').textContent = '';
+  show('viewQrCheck');
+  $('qrPass').focus();
+}
+
+async function unlockQr() {
+  const pass = $('qrPass').value;
+  if (!pass) return;
+  $('qrUnlock').disabled = true;
+  $('qrPassStatus').textContent = 'Checking…';
+  try {
+    const stored = await D.getRawKeyB64();
+    let ok = false;
+    for (const rounds of [C.ITERATIONS, C.LEGACY_ITERATIONS]) {
+      if (C.b64(await C.deriveKey(pass, status.email || '', rounds)) === stored) { ok = true; break; }
+    }
+    $('qrPass').value = '';
+    if (ok) await openQr();
+    else $('qrPassStatus').textContent = "That isn't your passphrase.";
+  } catch (e) {
+    $('qrPassStatus').textContent = `Couldn't check: ${e.message}`;
+  } finally {
+    $('qrUnlock').disabled = false;
+  }
 }
 
 async function openQr() {
@@ -294,7 +353,8 @@ $('send').addEventListener('click', async () => {
   if (r?.ok) {
     composerText.value = '';
     syncComposer();
-    toast('Sent to your other devices');
+    toast(r.queued ? "No connection. It'll send when you're back online." : 'Sent to your other devices', r.queued ? { ms: 4000 } : {});
+    renderWaiting();
     loadHistory();
   } else {
     toast(`Not sent: ${r?.error || 'no connection'}`, { kind: 'err', ms: 4000 });
@@ -363,11 +423,17 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (sender.id !== chrome.runtime.id || msg?.target !== 'progress') return;
   if (msg.state === 'sending') {
     if (msg.size >= PROGRESS_MIN) transfers.set(msg.id, { name: msg.name, size: msg.size, sent: msg.sent, total: msg.total });
+  } else if (msg.state === 'waiting') {
+    transfers.delete(msg.id);
+    pendingSmall = Math.max(0, pendingSmall - 1);
+    toast(msg.auth ? 'Sign in again to send it.' : "No connection. It'll send when you're back online.", { ms: 4000 });
+    setTimeout(renderWaiting, 100);
   } else {
     const wasBig = transfers.delete(msg.id);
     if (!wasBig) pendingSmall = Math.max(0, pendingSmall - 1);
     if (msg.state === 'done') {
       if (!pendingSmall && !transfers.size) toast('Sent to your other devices');
+      renderWaiting();
       loadHistory();
     } else {
       toast(`${msg.name} not sent: ${msg.error}`, { kind: 'err', ms: 5000 });
@@ -375,6 +441,24 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   }
   renderTransfers();
 });
+
+/** Things held until there is a connection. */
+async function renderWaiting() {
+  const waiting = (await S.allQueued().catch(() => [])).filter((r) => r.state === 'waiting').sort((a, b) => a.at - b.at);
+  const ul = $('waiting');
+  ul.replaceChildren();
+  for (const r of waiting) {
+    const li = el('li', 'transfer waiting');
+    const name = r.kind === 'text' ? await r.blob.slice(0, 200).text() : r.name || 'file';
+    const cancel = el('button', 't-cancel', 'Cancel');
+    cancel.setAttribute('aria-label', `Don't send ${name}`);
+    cancel.addEventListener('click', async () => { await bg({ type: 'cancel-queued', id: r.id }); renderWaiting(); });
+    const top = el('div', 't-top');
+    top.append(el('span', 't-name', name.replace(/\s+/g, ' ')), el('span', 't-pct', 'Waiting to send'), cancel);
+    li.append(top);
+    ul.append(li);
+  }
+}
 $('attach').addEventListener('click', () => $('files').click());
 $('files').addEventListener('change', (e) => { sendFiles(e.target.files); e.target.value = ''; });
 // Ctrl+V of an image or a file copied in Explorer, or dragging files onto the popup.
@@ -436,25 +520,25 @@ async function toPng(blob) {
   return canvas.convertToBlob({ type: 'image/png' });
 }
 
-async function copyClip(key, clip, opened, row) {
+async function copyClip(clip, opened, row) {
   row.disabled = true;
   try {
     const { header } = opened;
     let message = 'Copied';
     if (header.kind === 'text' && header.size <= D.MAX_CLIPBOARD_TEXT) {
-      const text = await D.readText(key, clip, opened);
+      const text = await D.readText(clip, opened);
       await bg({ type: 'mark-hash', hash: await D.sha256Text(text) }); // never send it back out
       await navigator.clipboard.writeText(text);
     } else if (header.kind === 'image') {
       await bg({ type: 'suppress-image' });
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': await toPng(await D.readBlob(key, clip, opened)) })]);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': await toPng(await D.readBlob(clip, opened)) })]);
       message = 'Image copied';
     } else {
       // Decrypted and saved by the background, so a big file keeps downloading if this closes.
       toast('Saving…', { ms: 0 });
       const r = await bg({ type: 'save-clip', id: clip.id });
       if (!r?.ok) throw new Error(r?.error || 'not saved');
-      message = 'Saved to Downloads/ClipBridge';
+      message = 'Saving to Downloads/ClipBridge';
     }
     toast(message);
     row.classList.add('done');
@@ -470,8 +554,8 @@ async function copyClip(key, clip, opened, row) {
   }
 }
 
-let currentKey = null;
-let clipCache = []; // [{ clip, opened, deviceId, preview }] — the last successful fetch, decrypted once
+let clipCache = []; // [{ clip, opened, deviceId, preview }] — what is on screen
+let shown = '';     // signature of it, so an unchanged list isn't redrawn under your mouse
 const thumbUrls = new Map(); // clip id -> object URL of its preview, kept while the popup is open
 
 function matchesSearch(entry) {
@@ -481,40 +565,71 @@ function matchesSearch(entry) {
   return [h.name, h.device, h.kind, entry.preview].filter(Boolean).join(' ').toLowerCase().includes(searchQuery);
 }
 
+const listMessage = (text) => { shown = ''; $('list').replaceChildren(el('li', 'empty', text)); };
+/** The newest clips plus every pinned one, however far down it is. */
+const visibleOf = (clips) => clips.filter((c, i) => i < D.MAX_VISIBLE || c.pinned);
+
+/** Text previews live in memory-only session storage, so reopening the popup needs no downloads. */
+const previewStore = async () => (await chrome.storage.session.get('previews')).previews || {};
+
+async function previewOf(clip, opened) {
+  if (opened?.header.kind !== 'text' || opened.header.size > 64000) return null;
+  try { return (await D.readText(clip, opened)).replace(/\s+/g, ' ').trim().slice(0, 2000); } catch { return null; }
+}
+
+/** Draws [clips] at once, then fills in any text previews that still have to be fetched. */
+async function showClips(clips) {
+  const my = ++loadSeq; // a newer list supersedes this one
+  const keys = await D.getKeys();
+  const { deviceId } = await D.identity();
+  const opened = await Promise.all(clips.map((c) => D.openClip(keys, c)));
+  const previews = await previewStore();
+  if (my !== loadSeq) return;
+  const draw = () => {
+    clipCache = clips.map((c, i) => ({ clip: c, opened: opened[i], deviceId, preview: previews[c.id] ?? null }));
+    const sig = JSON.stringify(clipCache.map((e) => [e.clip.id, e.clip.pinned, e.preview !== null]));
+    if (sig !== shown) { shown = sig; renderList(); }
+  };
+  draw();
+  const missing = clips.map((c, i) => [c, opened[i]]).filter(([c, o]) => previews[c.id] === undefined && o?.header.kind === 'text');
+  if (!missing.length) return;
+  await Promise.all(missing.map(async ([c, o]) => { const p = await previewOf(c, o); if (p !== null) previews[c.id] = p; }));
+  if (my !== loadSeq) return;
+  const ids = new Set(clips.map((c) => c.id));
+  await chrome.storage.session.set({ previews: Object.fromEntries(Object.entries(previews).filter(([id]) => ids.has(id))) }).catch(() => {});
+  draw();
+}
+
+async function showCached() {
+  const { snapshot } = await chrome.storage.session.get('snapshot');
+  if (snapshot?.length) await showClips(snapshot).catch(() => {});
+}
+
 async function loadHistory() {
-  const my = ++loadSeq; // a newer load supersedes this one
-  const ul = $('list');
-  const empty = (text) => { ul.replaceChildren(el('li', 'empty', text)); };
-  let key, clips;
+  let clips;
   try {
-    key = await D.getKey();
-    clips = (await D.listClips(D.MAX_VISIBLE + 10)).slice(0, D.MAX_VISIBLE); // small headroom, same idea as the Android app
+    clips = visibleOf(await D.listClips(200));
   } catch (e) {
-    if (my === loadSeq) empty(e instanceof D.AuthError ? 'Sign in again to see your clips.' : `Can't reach Drive: ${e.message}`);
+    if (e instanceof D.AuthError) listMessage('Sign in again to see your clips.');
+    else if (!clipCache.length) listMessage(`Can't reach Drive: ${e.message}`);
+    else toast("Offline. Showing what was there last.", { ms: 4000 });
     return;
   }
-  const { deviceId } = await D.identity();
-  const opened = await Promise.all(clips.map((c) => D.openClip(key, c)));
-  // Text previews are decrypted up front (small, fast) so the search box can match on content
-  // from the moment the list appears, not just once each row's async render catches up.
-  const previews = await Promise.all(clips.map(async (c, i) => {
-    const o = opened[i];
-    if (o?.header.kind !== 'text' || o.header.size > 64000) return null;
-    try { return (await D.readText(key, c, o)).replace(/\s+/g, ' ').trim(); } catch { return null; }
-  }));
-  if (my !== loadSeq) return;
-  currentKey = key;
-  clipCache = clips.map((c, i) => ({ clip: c, opened: opened[i], deviceId, preview: previews[i] }));
+  await showClips(clips);
   S.keepThumbs(clips.map((c) => c.id)).catch(() => {});
-  renderList();
 }
+
+// The background checks Drive every few seconds; show what it finds while the popup is open.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'session' || !changes.snapshot?.newValue || $('viewMain').hidden) return;
+  showClips(changes.snapshot.newValue).catch(() => {});
+});
 
 function renderList() {
   const ul = $('list');
-  const empty = (text) => { ul.replaceChildren(el('li', 'empty', text)); };
-  if (!clipCache.length) return empty('Nothing yet. Copy something here or on your phone, or send a file.');
+  if (!clipCache.length) return void ul.replaceChildren(el('li', 'empty', 'Nothing yet. Copy something here or on your phone, or send a file.'));
   const visible = clipCache.filter(matchesSearch);
-  if (!visible.length) return empty('Nothing matches that search.');
+  if (!visible.length) return void ul.replaceChildren(el('li', 'empty', 'Nothing matches that search.'));
   ul.replaceChildren();
   const pinned = visible.filter((e) => e.clip.pinned);
   const recent = visible.filter((e) => !e.clip.pinned);
@@ -535,7 +650,7 @@ async function showThumb(tile, c, o) {
     let blob = await S.getThumb(c.id).catch(() => null);
     if (!blob) {
       if (o.header.size > 3_000_000) return; // not worth the download just for a preview
-      blob = await S.makeThumb(await D.readBlob(currentKey, c, o));
+      blob = await S.makeThumb(await D.readBlob(c, o));
       if (!blob) return;
       S.putThumb(c.id, blob).catch(() => {});
     }
@@ -613,7 +728,7 @@ function buildRow({ clip: c, opened: o, deviceId, preview }) {
   act.append(icon(h.kind === 'file' ? 'save' : 'copy'));
   row.title = h.kind === 'file' ? 'Save to Downloads/ClipBridge' : h.kind === 'image' ? 'Copy image' : 'Copy';
   row.setAttribute('aria-label', `${h.kind === 'file' ? 'Save' : 'Copy'} ${h.kind === 'text' ? 'text' : h.name}`);
-  row.addEventListener('click', () => copyClip(currentKey, c, o, row));
+  row.addEventListener('click', () => copyClip(c, o, row));
 
   if (h.kind === 'text') {
     tile.textContent = 'Aa';

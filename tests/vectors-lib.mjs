@@ -20,6 +20,7 @@ export async function buildVectors() {
   for (const [passphrase, email, iterations] of [
     ['correct horse battery staple', 'someone@example.com', 1000],
     ['  Pässwörd with ünïcödé ✓ 🔑  ', '  MixedCase@Example.COM \n', 2000],
+    ['purple couch tuesday', 'a+b@gmail.com', C.LEGACY_ITERATIONS],
     ['purple couch tuesday', 'a+b@gmail.com', C.ITERATIONS],
   ]) {
     const key = await C.deriveKey(passphrase, email, iterations);
@@ -88,6 +89,18 @@ export async function buildVectors() {
     { id: 'f', createdTime: '2026-01-01T00:00:00.500Z', pinned: true },
   ];
   v.prune = [0, 1, 2, 3, 10].map((keep) => ({ items, keep, delete: L.planPrune(items, keep) }));
+
+  // Clips sent together are spared for a day, however many there are.
+  const now = Date.parse('2026-01-03T00:00:00.000Z');
+  const batch = [
+    { id: 'old', createdTime: '2026-01-01T12:00:00.000Z', pinned: false, batch: true },
+    { id: 'edge', createdTime: '2026-01-02T00:00:00.000Z', pinned: false, batch: true },
+    { id: 'b1', createdTime: '2026-01-02T00:00:00.001Z', pinned: false, batch: true },
+    { id: 'b2', createdTime: '2026-01-02T12:00:00.000Z', pinned: false, batch: true },
+    { id: 's1', createdTime: '2026-01-02T13:00:00.000Z', pinned: false, batch: false },
+    { id: 's2', createdTime: '2026-01-02T14:00:00.000Z', pinned: false, batch: false },
+  ];
+  v.pruneBatch = [0, 1, 3].map((keep) => ({ items: batch, keep, now, delete: L.planPrune(batch, keep, now) }));
 
   v.safeName = ['photo.jpg', '../../etc/passwd', '..', '...', '', '   ', 'a:b*c?d"e<f>g|h\\i/j', 'tab\tname\u0001.txt',
     '﻿ bom name  ', 'x'.repeat(130) + '.txt', '  spaced  .pdf  ', 'ok name']

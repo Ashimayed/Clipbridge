@@ -30,6 +30,7 @@ class ClipApp : Application() {
         repo = ClipRepository(this, prefs, KeyVault(this), DriveApi())
         Notifier.createChannels(this)
         scope.launch { runCatching { repo.cleanupStaging() } }
+        scope.launch { runCatching { if (!repo.outbox.isEmpty()) SendJobService.schedule(this@ClipApp) } }
     }
 }
 

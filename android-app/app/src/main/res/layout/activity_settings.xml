@@ -55,6 +55,26 @@
                     <Switch android:id="@+id/rowReceiveSwitch" android:layout_width="wrap_content" android:layout_height="wrap_content" android:contentDescription="Receive from Chrome" />
                 </LinearLayout>
                 <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="16dp" android:background="@color/line" />
+                <LinearLayout android:id="@+id/rowGallery" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:background="?android:attr/selectableItemBackground" android:gravity="center_vertical" android:minHeight="56dp"
+                    android:paddingStart="16dp" android:paddingTop="10dp" android:paddingEnd="12dp" android:paddingBottom="10dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView style="@style/T.Row" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Save received photos to Gallery" android:textColor="@color/ink" />
+                        <TextView style="@style/T.Meta" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="In Pictures/ClipBridge" />
+                    </LinearLayout>
+                    <Switch android:id="@+id/rowGallerySwitch" android:layout_width="wrap_content" android:layout_height="wrap_content" android:contentDescription="Save received photos to Gallery" />
+                </LinearLayout>
+                <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="16dp" android:background="@color/line" />
+                <LinearLayout android:id="@+id/rowWidget" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:background="?android:attr/selectableItemBackground" android:gravity="center_vertical" android:minHeight="56dp"
+                    android:paddingStart="16dp" android:paddingTop="10dp" android:paddingEnd="12dp" android:paddingBottom="10dp">
+                    <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
+                        <TextView style="@style/T.Row" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Home screen widget" android:textColor="@color/ink" />
+                        <TextView style="@style/T.Meta" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Send the clipboard without opening the app" />
+                    </LinearLayout>
+                    <ImageView android:layout_width="24dp" android:layout_height="24dp" android:contentDescription="@null" android:src="@drawable/ic_chevron" android:tint="@color/ink2" />
+                </LinearLayout>
+                <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginStart="16dp" android:background="@color/line" />
                 <LinearLayout android:id="@+id/rowBattery" android:layout_width="match_parent" android:layout_height="wrap_content"
                     android:background="?android:attr/selectableItemBackground" android:gravity="center_vertical" android:minHeight="56dp"
                     android:paddingStart="16dp" android:paddingTop="10dp" android:paddingEnd="12dp" android:paddingBottom="10dp">
