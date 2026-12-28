@@ -46,7 +46,12 @@ class Prefs(context: Context) {
      */
     var seenIds: List<String>?
         get() = sp.getString(KEY_SEEN, null)?.split(',')?.filter { it.isNotBlank() }
-        set(v) = sp.edit().putString(KEY_SEEN, v?.take(60)?.joinToString(",")).apply()
+        set(v) = sp.edit().putString(KEY_SEEN, v?.take(SEEN_CAP)?.joinToString(",")).apply()
+
+    /** Also keep received photos in Pictures/ClipBridge, where the Gallery shows them. */
+    var saveToGallery: Boolean
+        get() = sp.getBoolean(KEY_GALLERY, false)
+        set(v) = sp.edit().putBoolean(KEY_GALLERY, v).apply()
 
     /** SHA-256 of the last thing we uploaded or put on the clipboard. Stops echo loops. */
     var lastHash: String?
@@ -64,13 +69,16 @@ class Prefs(context: Context) {
         // syncMode and deviceName are device preferences, not account data: they survive sign-out on purpose.
     }
 
-    private companion object {
-        const val KEY_DEVICE_ID = "device_id"
-        const val KEY_EMAIL = "email"
-        const val KEY_SYNC = "sync_enabled"
-        const val KEY_SEEN = "seen_ids"
-        const val KEY_LAST_HASH = "last_hash"
-        const val KEY_SYNC_MODE = "sync_mode"
-        const val KEY_DEVICE_NAME = "device_name"
+    companion object {
+        /** Must stay above the number of clips listed per poll, or old clips would look new again. */
+        const val SEEN_CAP = 500
+        private const val KEY_GALLERY = "save_to_gallery"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_EMAIL = "email"
+        private const val KEY_SYNC = "sync_enabled"
+        private const val KEY_SEEN = "seen_ids"
+        private const val KEY_LAST_HASH = "last_hash"
+        private const val KEY_SYNC_MODE = "sync_mode"
+        private const val KEY_DEVICE_NAME = "device_name"
     }
 }

@@ -1,7 +1,8 @@
 // Small IndexedDB helper shared by the popup, the offscreen page and the background worker
 // (they all share this extension's private origin; no web page or other extension can read it).
-//   outbox: files picked in the popup, waiting to be encrypted and sent. Handing them over through
-//           here lets the upload keep going after the popup closes. Removed as soon as each is sent.
+//   outbox: files and text waiting to be encrypted and sent. Handing them over through here lets an
+//           upload keep going after the popup closes, and lets it wait for a connection.
+//           Removed as soon as each is sent.
 //   thumbs: small downscaled previews of image clips, so the list doesn't re-download images every
 //           time it opens. Cleared on sign-out, passphrase change and "Delete all clips".
 
@@ -35,29 +36,56 @@ async function tx(store, mode, fn) {
 }
 
 // ------------------------------------------------------------------ outbox
+// Everything waiting to be sent. A record is { id, kind: 'file'|'text', blob, name, type, size, at,
+// state: 'sending'|'waiting', batch, attempts, nextTryAt }.
 
-/** Queues files; returns their outbox ids, in order. */
-export async function queueFiles(files) {
-  const ids = [];
+export const MAX_QUEUED = 50;
+
+const record = (blob, extra) => ({
+  id: crypto.randomUUID(), blob, name: '', type: blob.type || '', size: blob.size, at: Date.now(),
+  kind: 'file', state: 'sending', batch: false, attempts: 0, nextTryAt: 0, ...extra,
+});
+
+async function putAll(records) {
   const db = await open();
   await new Promise((resolve, reject) => {
     const t = db.transaction('outbox', 'readwrite');
     const s = t.objectStore('outbox');
-    for (const f of files) {
-      const id = crypto.randomUUID();
-      ids.push(id);
-      s.put({ id, blob: f, name: f.name || '', type: f.type || '', size: f.size, at: Date.now() });
-    }
+    for (const r of records) s.put(r);
     t.oncomplete = resolve;
     t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
   });
-  return ids;
+}
+
+/** Queues files about to be sent; returns their outbox ids, in order. */
+export async function queueFiles(files) {
+  const batch = files.length > 1;
+  const records = [...files].map((f) => record(f, { name: f.name || '', batch }));
+  await putAll(records);
+  return records.map((r) => r.id);
+}
+
+/** Holds something that could not be sent (no connection) until it can be. Oldest make room. */
+export async function queueWaiting(blob, extra = {}) {
+  const all = await allQueued();
+  const overflow = all.sort((a, b) => a.at - b.at).slice(0, Math.max(0, all.length + 1 - MAX_QUEUED));
+  for (const r of overflow) await dropQueued(r.id);
+  const r = record(blob, { state: 'waiting', batch: true, ...extra });
+  await putAll([r]);
+  return r.id;
 }
 
 export const takeQueued = (id) => tx('outbox', 'readonly', (s) => s.get(id));
+export const allQueued = () => tx('outbox', 'readonly', (s) => s.getAll());
 export const dropQueued = (id) => tx('outbox', 'readwrite', (s) => s.delete(id));
-export const queuedIds = () => tx('outbox', 'readonly', (s) => s.getAllKeys());
 export const clearQueue = () => tx('outbox', 'readwrite', (s) => s.clear());
+
+/** Changes some fields of a queued record; does nothing if it is gone (cancelled or sent). */
+export async function updateQueued(id, patch) {
+  const r = await takeQueued(id);
+  if (r) await putAll([{ ...r, ...patch }]);
+}
 
 // ------------------------------------------------------------------ thumbnails
 

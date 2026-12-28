@@ -25,6 +25,7 @@ data class DriveClip(
     val origin: String,       // random device id (not personal data)
     val description: String?, // encrypted header
     val pinned: Boolean = false, // visible in plain appProperties: a bit, never the clip's content
+    val batch: Boolean = false,  // sent together with others: spared from pruning for a day
 )
 
 /** 401: token expired or revoked. */
@@ -37,8 +38,10 @@ class PermanentException(msg: String, val code: Int) : IOException(msg)
 /** Upload progress: [sent] of [total] ciphertext bytes. Called from the upload thread. */
 fun interface Progress { fun update(sent: Long, total: Long) }
 
-class DriveApi {
+/** [interceptor] lets tests stand in for Google Drive; the app never passes one. */
+class DriveApi(interceptor: okhttp3.Interceptor? = null) {
     private val http = OkHttpClient.Builder()
+        .apply { if (interceptor != null) addInterceptor(interceptor) }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(0, TimeUnit.SECONDS) // big uploads stream for as long as they need
@@ -47,27 +50,38 @@ class DriveApi {
     /** Polling must never hang the loop: the whole call is capped at 15 s. */
     private val quick = http.newBuilder().callTimeout(15, TimeUnit.SECONDS).build()
 
+    /** Newest first, up to [pageSize] clips (Drive may hand them over in more than one page). */
     fun list(token: String, pageSize: Int = 20): List<DriveClip> {
-        val url = "$BASE/files".toHttpUrl().newBuilder()
-            .addQueryParameter("spaces", "appDataFolder")
-            .addQueryParameter("orderBy", "createdTime desc")
-            .addQueryParameter("pageSize", pageSize.toString())
-            .addQueryParameter("fields", "files(id,size,createdTime,description,appProperties)")
-            .build()
-        val body = execute(quick, get(url.toString(), token)) { it.body!!.string() }
-        val arr = JSONObject(body).optJSONArray("files") ?: return emptyList()
-        return (0 until arr.length()).map { i ->
-            val o = arr.getJSONObject(i)
-            val props = o.optJSONObject("appProperties")
-            DriveClip(
-                id = o.getString("id"),
-                size = o.optString("size", "0").toLongOrNull() ?: 0L,
-                createdTime = o.optString("createdTime", ""),
-                origin = props?.optString("origin", "") ?: "",
-                description = o.optString("description", "").ifBlank { null },
-                pinned = props?.optString("pinned", "") == "1",
-            )
-        }
+        val out = ArrayList<DriveClip>()
+        var page: String? = null
+        var rounds = 0
+        do {
+            val url = "$BASE/files".toHttpUrl().newBuilder()
+                .addQueryParameter("spaces", "appDataFolder")
+                .addQueryParameter("orderBy", "createdTime desc")
+                .addQueryParameter("pageSize", (pageSize - out.size).coerceIn(1, 1000).toString())
+                .addQueryParameter("fields", "nextPageToken,files(id,size,createdTime,description,appProperties)")
+                .apply { page?.let { addQueryParameter("pageToken", it) } }
+                .build()
+            val json = JSONObject(execute(quick, get(url.toString(), token)) { it.body!!.string() })
+            val arr = json.optJSONArray("files") ?: JSONArray()
+            for (i in 0 until arr.length()) out += clipFrom(arr.getJSONObject(i))
+            page = json.optString("nextPageToken", "").ifBlank { null }
+        } while (page != null && out.size < pageSize && ++rounds < 10)
+        return out
+    }
+
+    private fun clipFrom(o: JSONObject): DriveClip {
+        val props = o.optJSONObject("appProperties")
+        return DriveClip(
+            id = o.getString("id"),
+            size = o.optString("size", "0").toLongOrNull() ?: 0L,
+            createdTime = o.optString("createdTime", ""),
+            origin = props?.optString("origin", "") ?: "",
+            description = o.optString("description", "").ifBlank { null },
+            pinned = props?.optString("pinned", "") == "1",
+            batch = props?.optString("batch", "") == "1",
+        )
     }
 
     /**
@@ -93,10 +107,10 @@ class DriveApi {
     }
 
     /** Already-encrypted small clip. Drive only sees a random name, a generic type, our device id, ciphertext. Returns the new id. */
-    fun uploadSmall(token: String, cipher: ByteArray, description: String, origin: String): String? {
+    fun uploadSmall(token: String, cipher: ByteArray, description: String, origin: String, batch: Boolean = false): String? {
         val multipart = MultipartBody.Builder()
             .setType("multipart/related".toMediaType())
-            .addPart(meta(description, origin).toString().toRequestBody(JSON))
+            .addPart(meta(description, origin, batch).toString().toRequestBody(JSON))
             .addPart(cipher.toRequestBody(OCTET))
             .build()
         val req = Request.Builder().url("$UPLOAD/files?uploadType=multipart&fields=id")
@@ -112,7 +126,7 @@ class DriveApi {
      */
     fun uploadEncryptedFile(
         token: String, file: File, key: ByteArray, prefix: ByteArray, description: String, origin: String,
-        progress: Progress? = null,
+        progress: Progress? = null, batch: Boolean = false,
     ): String? {
         val plainSize = file.length()
         val cipherSize = Crypto.cipherLength(plainSize)
@@ -121,7 +135,7 @@ class DriveApi {
             .header(AUTH, "Bearer $token")
             .header("X-Upload-Content-Type", OCTET.toString())
             .header("X-Upload-Content-Length", cipherSize.toString())
-            .post(meta(description, origin).toString().toRequestBody(JSON))
+            .post(meta(description, origin, batch).toString().toRequestBody(JSON))
             .build()
         val session = execute(http, start) { it.header("Location") }
             ?: throw TransientException("Drive did not start the upload")
@@ -198,7 +212,7 @@ class DriveApi {
 
     /** Keep only the newest [keep] UNPINNED clips so Drive never fills up. Pinned clips are never dropped here. */
     fun prune(token: String, keep: Int = MAX_CLIPS) {
-        val items = list(token, pageSize = 100).map { PruneItem(it.id, it.createdTime, it.pinned) }
+        val items = list(token, pageSize = 1000).map { PruneItem(it.id, it.createdTime, it.pinned, it.batch) }
         PrunePlan.idsToDelete(items, keep).forEach { id -> runCatching { delete(token, id) } }
     }
 
@@ -212,12 +226,12 @@ class DriveApi {
 
     private fun get(url: String, token: String) = Request.Builder().url(url).header(AUTH, "Bearer $token").build()
 
-    private fun meta(description: String, origin: String) = JSONObject()
+    private fun meta(description: String, origin: String, batch: Boolean) = JSONObject()
         .put("name", "cb-${System.currentTimeMillis()}.bin")
         .put("mimeType", OCTET.toString())
         .put("parents", JSONArray().put("appDataFolder"))
         .put("description", description)
-        .put("appProperties", JSONObject().put("origin", origin).put("v", "1"))
+        .put("appProperties", JSONObject().put("origin", origin).put("v", "1").apply { if (batch) put("batch", "1") })
 
     private inline fun <T> execute(client: OkHttpClient, req: Request, onOk: (Response) -> T): T {
         val resp = try {

@@ -48,7 +48,7 @@
             android:name=".CaptureActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:noHistory="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density"
             android:taskAffinity=""
             android:theme="@style/Theme.ClipBridge.Transparent" />
 
@@ -58,7 +58,7 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/share_label"
-            android:noHistory="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density"
             android:taskAffinity=""
             android:theme="@style/Theme.ClipBridge.Transparent">
             <intent-filter>
@@ -81,6 +81,23 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the clipboard in sync with the user's own Google Drive" />
         </service>
+
+        <!-- Sends what was waiting for a connection. Only the system can start it. -->
+        <service
+            android:name=".SendJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <receiver
+            android:name=".SendWidget"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/send_widget" />
+        </receiver>
 
         <service
             android:name=".SendTileService"

@@ -7,6 +7,8 @@ import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -38,7 +40,13 @@ object Auth {
             val now = System.currentTimeMillis()
             val c = cached
             if (c != null && now - cachedAt < TOKEN_TTL_MS) return c
-            val result = Identity.getAuthorizationClient(context).authorize(request(email)).await()
+            val result = try {
+                Identity.getAuthorizationClient(context).authorize(request(email)).await()
+            } catch (e: ApiException) {
+                val offline = e.statusCode == CommonStatusCodes.NETWORK_ERROR || e.statusCode == CommonStatusCodes.TIMEOUT ||
+                    e.statusCode == CommonStatusCodes.INTERNAL_ERROR
+                if (offline) throw TransientException("No connection (sign-in)") else throw e
+            }
             return accept(result)
         }
     }

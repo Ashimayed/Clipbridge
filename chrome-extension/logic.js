@@ -50,8 +50,17 @@ export function redact(s, max = 300) {
 
 export const MAX_PINS = 10;
 
-/** ids to delete: keep the newest `keep` UNPINNED clips; pinned clips are never deleted. */
-export function planPrune(items, keep) {
+/**
+ * How long clips that were sent together (several files at once, or a queue catching up) are safe
+ * from pruning, so the other device can fetch all of them even when there are more than the limit.
+ */
+export const BATCH_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * ids to delete: keep the newest `keep` UNPINNED clips; pinned clips are never deleted, and a
+ * clip from a batch is kept for BATCH_GRACE_MS however many there are.
+ */
+export function planPrune(items, keep, now = Date.now()) {
   const newestFirst = [...items].sort((a, b) =>
     a.createdTime < b.createdTime ? 1 : a.createdTime > b.createdTime ? -1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   let unpinned = 0;
@@ -59,7 +68,9 @@ export function planPrune(items, keep) {
   for (const c of newestFirst) {
     if (c.pinned) continue;
     unpinned++;
-    if (unpinned > keep) out.push(c.id);
+    if (unpinned <= keep) continue;
+    if (c.batch && now - Date.parse(c.createdTime) < BATCH_GRACE_MS) continue;
+    out.push(c.id);
   }
   return out;
 }

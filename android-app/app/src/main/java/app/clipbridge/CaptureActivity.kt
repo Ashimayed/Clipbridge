@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,12 +107,8 @@ open class CaptureActivity : ComponentActivity() {
         val force = isShareEntry
         lifecycleScope.launch {
             // Only a clipboard capture needs a fingerprint (to skip re-sending the same thing).
-            val staged = uris.mapNotNull { u -> runCatching { ca.repo.stage(u, hash = !force) }.getOrNull() }
-            if (staged.isEmpty()) {
-                toast("Couldn't read that item")
-            } else {
-                ca.scope.launch { sendAll(ca, staged, force) }
-            }
+            val staged = stageAll(ca, uris, hash = !force, fromOtherApp = isShareEntry)
+            if (staged.isNotEmpty()) ca.scope.launch { sendAll(ca, staged, force) }
             finish()
         }
     }
@@ -119,17 +116,48 @@ open class CaptureActivity : ComponentActivity() {
     private fun toast(msg: String) = Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
 
     companion object {
+        /** Copies each item into our cache, and says so if any of them couldn't be read. */
+        suspend fun stageAll(app: ClipApp, uris: List<Uri>, hash: Boolean, fromOtherApp: Boolean): List<Staged> {
+            var failure: Throwable? = null
+            val staged = uris.mapNotNull { u ->
+                runCatching { app.repo.stage(u, hash, fromOtherApp) }
+                    .onFailure { if (it is CancellationException) throw it; if (failure == null) failure = it }
+                    .getOrNull()
+            }
+            val missed = uris.size - staged.size
+            if (missed > 0) {
+                val why = (failure as? PermanentException)?.message
+                val msg = if (uris.size == 1) why ?: "Couldn't read that item"
+                    else "Couldn't read $missed of ${uris.size} items" + (why?.let { ". $it" } ?: "")
+                withContext(Dispatchers.Main) { Toast.makeText(app, msg, Toast.LENGTH_LONG).show() }
+                Notifier.alert(app, "Not everything was sent", msg)
+                DebugLog.add("Couldn't read $missed of ${uris.size} shared items")
+            }
+            return staged
+        }
+
         /** Sends staged files one by one, then reports once (not a toast per file). */
         suspend fun sendAll(app: ClipApp, staged: List<Staged>, force: Boolean) {
             if (staged.size == 1) { report(app, runCatching { app.repo.sendStaged(staged[0], force) }); return }
             var failure: Throwable? = null
-            for (s in staged) runCatching { app.repo.sendStaged(s, force) }.onFailure { if (failure == null) failure = it }
-            report(app, failure?.let { Result.failure(it) } ?: Result.success(SendResult.SENT))
+            var queued = false
+            for (s in staged) {
+                runCatching { app.repo.sendStaged(s, force, batch = true) }
+                    .onSuccess { if (it == SendResult.QUEUED) queued = true }
+                    .onFailure { if (failure == null) failure = it }
+            }
+            report(app, failure?.let { Result.failure(it) } ?: Result.success(if (queued) SendResult.QUEUED else SendResult.SENT))
         }
 
         suspend fun report(app: ClipApp, r: Result<SendResult>) = withContext(Dispatchers.Main) {
             val msg = r.fold(
-                onSuccess = { if (it == SendResult.SENT) "Sent to your other devices" else "Already on your other devices" },
+                onSuccess = {
+                    when (it) {
+                        SendResult.SENT -> "Sent to your other devices"
+                        SendResult.ALREADY_SYNCED -> "Already on your other devices"
+                        SendResult.QUEUED -> "No connection. It'll send when you're back online."
+                    }
+                },
                 onFailure = { e ->
                     if (e is NoKeyException) {
                         "Open ClipBridge and set your passphrase"

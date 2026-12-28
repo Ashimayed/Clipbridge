@@ -45,7 +45,7 @@
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
     </span>
     <h1 class="title">You're all set</h1>
-    <p class="muted">Your phone should show this same key check code. If it differs, the passphrases don't match.</p>
+    <p id="doneNote" class="muted">Your phone should show this same key check code. If it differs, the passphrases don't match.</p>
     <div id="doneCode" class="bigcode"></div>
     <button id="doneBtn" class="btn accent block">Done</button>
   </section>
@@ -75,7 +75,9 @@
       </button>
     </div>
 
+    <p id="paused" class="paused" hidden>Receiving is paused. New clips show here but aren't copied or saved.</p>
     <ul id="transfers" class="transfers" aria-live="polite" aria-label="Files being sent"></ul>
+    <ul id="waiting" class="transfers" aria-live="polite" aria-label="Waiting to send"></ul>
 
     <div class="search">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -107,9 +109,18 @@
       </button>
     </div>
     <div class="group">
+      <div class="item"><span id="receiveLabel">Receive on this computer</span>
+        <button id="receive" class="switch" role="switch" aria-checked="true" aria-labelledby="receiveLabel"><i></i></button>
+      </div>
       <button id="openSync" class="item"><span>Sync speed</span><span class="row-right"><span id="setSyncMode" class="muted"></span>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></span>
       </button>
+    </div>
+    <h2 class="label keys-label">Keyboard shortcuts</h2>
+    <div class="group">
+      <div class="item"><span>Send clipboard</span><kbd id="keySend"></kbd></div>
+      <div class="item"><span>Pause auto-send</span><kbd id="keyPause"></kbd></div>
+      <button id="editKeys" class="item">Change shortcuts</button>
     </div>
     <div class="group">
       <button id="deleteAll" class="item danger">Delete all clips</button>
@@ -146,6 +157,21 @@
       <h1 class="title">Sync speed</h1>
     </div>
     <div id="syncOptions" class="group"></div>
+  </section>
+
+  <!-- 7a. Ask for the passphrase again before showing the key as a QR code -->
+  <section id="viewQrCheck" class="view" hidden>
+    <div class="head">
+      <button id="qrCheckBack" class="icon back" aria-label="Back">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <h1 class="title">Confirm it's you</h1>
+    </div>
+    <p class="muted">The QR code contains your encryption key. Anyone who scans it can read your clips.</p>
+    <label for="qrPass">Passphrase</label>
+    <input id="qrPass" type="password" autocomplete="current-password">
+    <button id="qrUnlock" class="btn accent block">Show QR code</button>
+    <p id="qrPassStatus" class="hint center" aria-live="polite"></p>
   </section>
 
   <!-- 7. QR pairing: shown on request, hides itself after a minute -->

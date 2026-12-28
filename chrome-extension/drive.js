@@ -37,11 +37,18 @@ export function checkId(id) {
   return id;
 }
 
+/** Being offline must not look like being signed out. */
+const RE_NETWORK = /connection|network|offline|timed? ?out|ERR_|unreachable/i;
+
 export async function getToken(interactive = false) {
   if (tokenSource) return tokenSource(interactive);
   let r;
   try { r = await chrome.identity.getAuthToken({ interactive }); }
-  catch (e) { throw new AuthError(e?.message || String(e)); }
+  catch (e) {
+    const message = e?.message || String(e);
+    if (!interactive && (navigator.onLine === false || RE_NETWORK.test(message))) throw new TransientError(`No connection (${message})`);
+    throw new AuthError(message);
+  }
   const token = typeof r === 'string' ? r : r?.token; // Chrome 105+ returns { token }
   if (!token) throw new AuthError('Google did not return a token');
   return token;
@@ -101,14 +108,23 @@ export async function withRetry(fn) {
 
 // ------------------------------------------------------------------ key
 
-let keyCache = { b64: null, key: null };
-
-/** The AES key from local storage, or throws NoKeyError. */
-export async function getKey() {
-  const raw = await getRawKeyB64();
-  if (keyCache.b64 !== raw) keyCache = { b64: raw, key: await C.importKey(C.unb64(raw)) };
-  return keyCache.key;
+const imported = new Map(); // raw base64 -> CryptoKey
+async function importCached(b64) {
+  if (!imported.has(b64)) imported.set(b64, await C.importKey(C.unb64(b64)));
+  return imported.get(b64);
 }
+
+/**
+ * The current key first, then the ones this computer used before the passphrase was changed, so
+ * older (and pinned) clips stay readable. New clips are always sealed with the first one.
+ */
+export async function getKeys() {
+  const { keyB64, oldKeys = [] } = await chrome.storage.local.get(['keyB64', 'oldKeys']);
+  if (!keyB64) throw new NoKeyError();
+  return Promise.all([keyB64, ...oldKeys].map(async (b64) => ({ b64, key: await importCached(b64) })));
+}
+
+export async function getKey() { return (await getKeys())[0].key; }
 
 /** The raw base64 key, for building a pairing QR. Same NoKeyError as getKey(). */
 export async function getRawKeyB64() {
@@ -119,34 +135,47 @@ export async function getRawKeyB64() {
 
 const headerCache = new Map();
 
-/** { prefix, header } for a clip, or null if this key can't open it (wrong passphrase / tampered). */
-export async function openClip(key, clip) {
+/** { prefix, header, key, keyB64 } for a clip, or null if none of our keys opens it. */
+export async function openClip(keys, clip) {
   const cached = headerCache.get(clip.id);
-  if (cached && cached.key === key) return cached.opened;
-  try {
-    const opened = await C.openHeader(key, clip.description);
-    headerCache.set(clip.id, { key, opened });
-    return opened;
-  } catch { return null; }
+  if (cached && keys.some((k) => k.b64 === cached.keyB64)) return cached;
+  for (const { b64, key } of keys) {
+    try {
+      const opened = { ...(await C.openHeader(key, clip.description)), key, keyB64: b64 };
+      headerCache.set(clip.id, opened);
+      return opened;
+    } catch { /* try the next key */ }
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------ Drive
 
-export async function listClips(pageSize = 20) {
-  const q = new URLSearchParams({
-    spaces: 'appDataFolder',
-    orderBy: 'createdTime desc',
-    pageSize: String(pageSize),
-    fields: 'files(id,size,createdTime,description,appProperties)',
-  });
-  const json = await (await call(`${DRIVE}/files?${q}`, {}, true, 15000)).json();
-  return (json.files || []).map((f) => ({
+/** Newest first, up to [max] clips (Drive may hand them over in more than one page). */
+export async function listClips(max = 20) {
+  const files = [];
+  let pageToken = '';
+  for (let page = 0; page < 10 && files.length < max; page++) {
+    const q = new URLSearchParams({
+      spaces: 'appDataFolder',
+      orderBy: 'createdTime desc',
+      pageSize: String(Math.min(max - files.length, 1000)),
+      fields: 'nextPageToken,files(id,size,createdTime,description,appProperties)',
+      ...(pageToken ? { pageToken } : {}),
+    });
+    const json = await (await call(`${DRIVE}/files?${q}`, {}, true, 15000)).json();
+    files.push(...(json.files || []));
+    pageToken = json.nextPageToken || '';
+    if (!pageToken) break;
+  }
+  return files.map((f) => ({
     id: f.id,
     size: Number(f.size || 0),
     createdTime: f.createdTime || '',
     origin: f.appProperties?.origin || '',
     description: f.description || null,
     pinned: f.appProperties?.pinned === '1',
+    batch: f.appProperties?.batch === '1',
   }));
 }
 
@@ -173,7 +202,7 @@ export const download = (id) => call(`${DRIVE}/files/${checkId(id)}?alt=media`, 
 export async function deleteClip(id) { await call(`${DRIVE}/files/${checkId(id)}`, { method: 'DELETE' }); }
 
 export async function prune() {
-  const all = await listClips(100);
+  const all = await listClips(1000);
   const ids = planPrune(all, MAX_CLIPS);
   for (const id of ids) { try { await deleteClip(id); } catch { /* other device already pruned it */ } }
 }
@@ -186,13 +215,13 @@ export async function deleteAll() {
   }
 }
 
-function metadata(description, origin) {
+function metadata(description, origin, batch) {
   return {
     name: `cb-${Date.now()}.bin`,
     mimeType: 'application/octet-stream',
     parents: ['appDataFolder'],
     description,
-    appProperties: { origin, v: '1' },
+    appProperties: { origin, v: '1', ...(batch ? { batch: '1' } : {}) },
   };
 }
 
@@ -219,7 +248,7 @@ async function putPiece(session, piece, range, onBytes) {
   if (res.status === 308 || (res.status >= 200 && res.status < 300)) {
     return { status: res.status, json: async () => JSON.parse(res.text || '{}') };
   }
-  if (res.status === 401) throw new AuthError('Google rejected the sign-in. Sign in again.');
+  if (res.status === 401) { await dropToken(token); throw new TransientError('The sign-in expired mid-upload'); }
   throw await classify(new Response(res.text, { status: res.status }));
 }
 
@@ -235,10 +264,10 @@ async function uploadedSoFar(session, total) {
  * Encrypts [blob] and uploads it. Small: one request. Large: 8 MiB resumable pieces, constant
  * memory. onProgress(sentBytes, totalBytes) is called for large uploads. Returns the new Drive id.
  */
-async function uploadEncrypted(key, blob, header, origin, onProgress) {
+async function uploadEncrypted(key, blob, header, origin, onProgress, batch) {
   const prefix = C.newPrefix();
   const description = await C.sealHeader(key, prefix, header);
-  const meta = metadata(description, origin);
+  const meta = metadata(description, origin, batch);
   const total = C.cipherLength(blob.size);
 
   if (total <= SMALL) {
@@ -318,33 +347,33 @@ async function uploadEncrypted(key, blob, header, origin, onProgress) {
   return id;
 }
 
-export async function sendText(key, text, who, hash) {
+export async function sendText(key, text, who, hash, { batch = false } = {}) {
   const bytes = new TextEncoder().encode(text);
   await withRetry(() => uploadEncrypted(key, new Blob([bytes]),
-    { name: 'clip.txt', mime: 'text/plain', kind: 'text', device: who.deviceLabel, size: bytes.length }, who.deviceId));
+    { name: 'clip.txt', mime: 'text/plain', kind: 'text', device: who.deviceLabel, size: bytes.length }, who.deviceId, null, batch));
   await prune().catch(() => {});
   return hash;
 }
 
 /** Uploads any file. Returns the new clip's Drive id (or null if Drive didn't say). */
-export async function sendBlob(key, blob, name, who, onProgress) {
+export async function sendBlob(key, blob, name, who, onProgress, { batch = false } = {}) {
   const mime = blob.type || 'application/octet-stream';
   const kind = mime.startsWith('image/') ? 'image' : 'file';
   const id = await withRetry(() => uploadEncrypted(key, blob,
-    { name: safeName(name), mime, kind, device: who.deviceLabel, size: blob.size }, who.deviceId, onProgress));
+    { name: safeName(name), mime, kind, device: who.deviceLabel, size: blob.size }, who.deviceId, onProgress, batch));
   await prune().catch(() => {});
   return id;
 }
 
-/** Downloads and decrypts a clip into a Blob of its real type. */
-export async function readBlob(key, clip, opened) {
+/** Downloads and decrypts a clip into a Blob of its real type. Only for things small enough for memory. */
+export async function readBlob(clip, opened) {
   const res = await download(clip.id);
-  const parts = await C.decryptStream(key, opened.prefix, res.body);
+  const parts = await C.decryptStream(opened.key, opened.prefix, res.body);
   return new Blob(parts, { type: opened.header.mime });
 }
 
-export async function readText(key, clip, opened) {
-  return (await readBlob(key, clip, opened)).text();
+export async function readText(clip, opened) {
+  return (await readBlob(clip, opened)).text();
 }
 
 // ------------------------------------------------------------------ small helpers

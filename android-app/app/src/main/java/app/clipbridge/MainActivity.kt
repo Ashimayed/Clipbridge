@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
             if (on == prefs.syncEnabled) return@setOnCheckedChangeListener
             prefs.syncEnabled = on
             if (on) SyncService.start(this) else SyncService.stop(this)
+            SendWidget.refresh(this)
             renderStatus()
         }
         searchBox.addTextChangedListener(watcher { applyFilter() })
@@ -134,6 +135,7 @@ class MainActivity : ComponentActivity() {
         ActivityClock.touch() // opening the app means you're likely about to paste something
         renderStatus()
         if (prefs.syncEnabled) SyncService.start(this) // no-op if already running
+        if (!repo.outbox.isEmpty()) app.scope.launch { runCatching { repo.flushOutbox() } }
         lifecycleScope.launch {
             try {
                 repo.refreshHistory(withPreviews = true)
@@ -325,10 +327,10 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return
         toast(if (uris.size == 1) "Sending…" else "Sending ${uris.size} items…")
         val ca = app
-        lifecycleScope.launch {
-            val staged = uris.mapNotNull { u -> runCatching { ca.repo.stage(u, hash = false) }.getOrNull() }
-            if (staged.isEmpty()) { toast("Couldn't read that item"); return@launch }
-            ca.scope.launch { CaptureActivity.sendAll(ca, staged, force = true) }
+        // App scope, so rotating the screen or leaving it doesn't drop the send half way.
+        ca.scope.launch {
+            val staged = CaptureActivity.stageAll(ca, uris, hash = false, fromOtherApp = false)
+            if (staged.isNotEmpty()) CaptureActivity.sendAll(ca, staged, force = true)
         }
     }
 
